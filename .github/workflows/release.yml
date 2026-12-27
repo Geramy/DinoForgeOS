@@ -180,6 +180,24 @@ jobs:
           cp runtime/sdk/cpp/examples/hello_files.cpp "${SDK_STAGE}/examples/"
           cp user/bin/src/bin/cat.rs user/bin/src/bin/desktop.rs user/bin/src/bin/userd.rs "${SDK_STAGE}/examples/"
           cp docs/*.md README.md AGENTS.md CLAUDE.md "${SDK_STAGE}/docs/"
+          printf '%s\n' \
+            "DinoForgeOS Developer SDK (${RELEASE_TAG})" \
+            "=========================================" \
+            "" \
+            "1. Loom GPU/NPU Compiler (bin/loomc):" \
+            "   ./bin/loomc --list-targets" \
+            "   ./bin/loomc --target gm20b --input loom/dinoforge.loom --out ./loom-out --inspect" \
+            "" \
+            "2. Clang C++23 App Compiler (bin/dinoforge-c++, requires host clang + lld):" \
+            "   ./bin/dinoforge-c++ --arch aarch64 --profile qemu-aarch64 examples/hello_cpp.cpp -o hello-cpp.elf" \
+            "" \
+            "3. Rust #![no_std] OS API Crates (rust-crates/):" \
+            "   Includes dinoforge/runtime/{abi,loom-gfx} and runtime/{syslib,loom-rt,loom-ui}" \
+            "   plus targets/rust-toolchain.toml and targets/user-linker.ld." \
+            "" \
+            "4. Full Documentation:" \
+            "   See docs/APPS_AND_SERVICES.md, docs/DRIVERS.md, and docs/ARCHITECTURE.md." \
+            > "${SDK_STAGE}/README-SDK.txt"
 
           tar -czf "release-dist/sdk/dinoforge-sdk-linux-x86_64-${RELEASE_TAG}.tar.gz" -C release-dist/sdk-stage "dinoforge-sdk-${RELEASE_TAG}"
 

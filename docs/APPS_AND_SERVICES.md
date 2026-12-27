@@ -8,10 +8,96 @@ DinoForgeOS runs Ring-3 applications (`/bin/*`, `/apps/<id>/app`) and isolated b
 
 | Language | Compiler / Toolchain | Primary Use Cases |
 | :--- | :--- | :--- |
-| **Rust** (`nightly`, `#![no_std]`) | `rustc` / `cargo` (`-Z build-std=core,alloc`) | Kernel (`kernel/*`), CRTP drivers (`drivers/*`), runtime (`runtime/*`), Ring-3 CLI tools (`/bin/*`), apps (`/apps/*`), and system services (`/services/*`) |
+| **Rust** (`nightly`, `#![no_std]`) | `rustc` / `cargo` (`-Z build-std=core,alloc`) | Kernel (`dinoforge/kernel/*`), CRTP drivers (`dinoforge/drivers/*`), runtime (`runtime/*`), Ring-3 CLI tools (`/bin/*`), apps (`/apps/*`), and system services (`/services/*`) |
 | **C / C++20 / C++23** | **Clang / LLVM** (`clang` / `clang++` + `ld.lld` via `./tools/dinoforge-c++`) | Native freestanding C/C++ apps linked against `runtime/sdk/libdino` and generated `<dinoforge/devices.hpp>` — powers `/bin/hello-cpp` and the `ports/firefox` Mozilla Gecko port |
-| **Loom** | `forge/builder` (`loom_pipeline.rs`, `maxwell_sm53.rs`) + vendor ISA backends | Unified **GPU compute + graphics/compositor shader language** compiled ahead-of-time to AMD RDNA/CDNA (`amdgcn-hsaco`), Apple AGX CDM/USC, Qualcomm Adreno 810/830, NVIDIA Maxwell `sm_53` GM20B SASS, AMD XDNA 2, Apple ANE, and Qualcomm Hexagon |
-| **Protocol Studio** | `kernel/net/src/protocol_studio.rs` + `offload_compiler.rs` | Declarative L3–L7 networking & routing rules (`Drop`, `Route`, GCRA `RateLimit`, `Count`, in-place `SetField`, `Mirror`) compiled directly to NIC hardware offloads with automatic kernel VPP fallback |
+| **Loom** | **`loomc`** (`cargo build --bin loomc` / `dinoforge-sdk/bin/loomc`) | Unified **GPU compute + graphics/compositor shader language** compiled ahead-of-time to AMD RDNA/CDNA (`amdgcn-hsaco`), Apple AGX CDM/USC, Qualcomm Adreno 810/830, NVIDIA Maxwell `sm_53` GM20B SASS, AMD XDNA 2, Apple ANE, and Qualcomm Hexagon |
+| **Protocol Studio** | `dinoforge/kernel/net/src/protocol_studio.rs` + `offload_compiler.rs` | Declarative L3–L7 networking & routing rules (`Drop`, `Route`, GCRA `RateLimit`, `Count`, in-place `SetField`, `Mirror`) compiled directly to NIC hardware offloads with automatic kernel VPP fallback |
+
+---
+
+## Using the Compilers
+
+You can use the compilers either directly from a cloned repo (`git clone --recurse-submodules https://github.com/Geramy/DinoForgeOS.git`) or from a downloaded release SDK tarball (`dinoforge-sdk-linux-x86_64-<tag>.tar.gz`).
+
+### 1. Loom GPU & NPU Shader/Compute Compiler (`loomc`)
+Build `loomc` locally (or run `bin/loomc` from the release SDK):
+
+```bash
+# Build loomc from source
+cargo build --release --bin loomc
+
+# List every supported GPU & NPU target ISA
+./target/release/loomc --list-targets
+
+# Compile a .loom source file for Nintendo Switch 1 (NVIDIA Maxwell sm_53 / gm20b)
+./target/release/loomc --target gm20b --input runtime/sdk/loom/dinoforge.loom --out ./build/switch-shaders --inspect
+
+# Compile for AMD Strix Halo Radeon 8060S (gfx1151), Apple M5 Max AGX, or Snapdragon Adreno 830
+./target/release/loomc --target gfx1151 --input my_shader.loom --out ./build/amd-shaders --inspect
+./target/release/loomc --target apple-m5-max-gpu --input my_shader.loom --out ./build/m5-shaders --inspect
+./target/release/loomc --target adreno_830 --input my_shader.loom --out ./build/s25u-shaders --inspect
+
+# Compile an NPU kernel (AMD XDNA 2, Apple 16-core ANE, or Qualcomm Hexagon v79)
+./target/release/loomc --target amd-xdna2 --input my_kernel.loom --out ./build/npu --inspect
+```
+
+The resulting `*.loom` code objects are loaded at runtime via `runtime_loom_rt::LoomRuntime` (or staged under `/sys/loom/<device>/*.loom` during `xtask build`).
+
+### 2. C / C++23 Freestanding Compiler (`dinoforge-c++` / Clang + LLD)
+Requires `clang`, `clang++`, and `ld.lld` installed on your host. Use `./tools/dinoforge-c++` (or `bin/dinoforge-c++` inside the release SDK):
+
+```bash
+# First generate the per-machine 1:1 <dinoforge/devices.hpp> header for your target profile
+cargo run -p xtask -- build --profile qemu-aarch64
+
+# Compile a freestanding C++23 app for aarch64 DinoForgeOS
+./tools/dinoforge-c++ \
+  --arch aarch64 \
+  --profile qemu-aarch64 \
+  user/cpp/hello_cpp.cpp \
+  -o ./hello-cpp.elf
+
+# Or compile for x86_64 DinoForgeOS (e.g., AMD Strix Halo / QEMU x86_64)
+./tools/dinoforge-c++ \
+  --arch x86_64 \
+  --profile amd-strix-halo-395 \
+  user/cpp/hello_cpp.cpp \
+  -o ./hello-cpp-x86_64.elf
+```
+
+Every built OS image also carries the C/C++23 headers and `libdino` sources on-image under `/sdk/include/` and `/sdk/src/`.
+
+### 3. Rust `#![no_std]` Compiler (`cargo` / `rustc` nightly)
+The repo's `rust-toolchain.toml` automatically selects Rust `nightly` with `rust-src`, `llvm-tools-preview`, and bare-metal `x86_64-unknown-none` / `aarch64-unknown-none` targets:
+
+```bash
+# Build all Ring-3 Rust /bin/* apps and /services/* daemons for aarch64
+RUSTFLAGS="-C link-arg=-T$(pwd)/user/init/linker.ld" \
+cargo build --manifest-path user/bin/Cargo.toml \
+  --target aarch64-unknown-none \
+  --release \
+  -Z build-std=core \
+  -Z build-std-features=compiler-builtins-mem
+
+# Build for x86_64
+RUSTFLAGS="-C link-arg=-T$(pwd)/user/init/linker.ld" \
+cargo build --manifest-path user/bin/Cargo.toml \
+  --target x86_64-unknown-none \
+  --release \
+  -Z build-std=core \
+  -Z build-std-features=compiler-builtins-mem
+
+# Or build a complete bootable OS image (kernel + init + /bin/* + /services/* + Loom shaders + /sdk/)
+cargo run -p xtask -- build --profile nintendo-switch-1
+```
+
+### 4. Extracting & Using the Release SDK Tarball
+```bash
+tar -xzf dinoforge-sdk-linux-x86_64-v0.1.0.tar.gz
+cd dinoforge-sdk-v0.1.0
+./bin/loomc --list-targets
+./bin/loomc --target gm20b --input loom/dinoforge.loom --out ./out --inspect
+```
 
 ---
 

@@ -85,8 +85,22 @@ One `#![no_std]` compositor and Liquid Glass shell drives every screen size with
 | :--- | :--- | :--- |
 | **Rust** (`nightly`, `#![no_std]`) | `rustc` / `cargo` (`-Z build-std=core,alloc`) | Kernel, CRTP drivers, `loom-ui` / `syslib` runtime, and static ELF64 userspace binaries & services |
 | **C / C++20 / C++23** | **Clang / LLVM** (`clang` / `clang++` + `ld.lld` via [`tools/dinoforge-c++`](tools/dinoforge-c++)) | Freestanding native apps against `runtime/sdk/libdino` + generated `<dinoforge/devices.hpp>` — powers `/bin/hello-cpp` and `ports/firefox` (Mozilla Gecko) |
-| **Loom** | `forge/builder` + vendor ISA backends | Unified **GPU compute + graphics/compositor shader language** targeting AMD RDNA/CDNA (`amdgcn-hsaco`), Apple AGX CDM/USC, Qualcomm Adreno 810/830, NVIDIA Maxwell `sm_53` GM20B SASS, AMD XDNA 2, Apple ANE, and Qualcomm Hexagon |
-| **Protocol Studio** | `kernel/net` (`protocol_studio.rs` + `offload_compiler.rs`) | Declarative networking & L7 routing rules compiled directly to NIC hardware offloads with automatic kernel VPP fallback |
+| **Loom** | **`loomc`** ([`forge/builder/src/bin/loomc.rs`](forge/builder/src/bin/loomc.rs)) + vendor ISA backends | Unified **GPU compute + graphics/compositor shader language** targeting AMD RDNA/CDNA (`amdgcn-hsaco`), Apple AGX CDM/USC, Qualcomm Adreno 810/830, NVIDIA Maxwell `sm_53` GM20B SASS, AMD XDNA 2, Apple ANE, and Qualcomm Hexagon |
+| **Protocol Studio** | `dinoforge/kernel/net` (`protocol_studio.rs` + `offload_compiler.rs`) | Declarative networking & L7 routing rules compiled directly to NIC hardware offloads with automatic kernel VPP fallback |
+
+```bash
+# Loom GPU/NPU compiler (`loomc`)
+cargo run --bin loomc -- --list-targets
+cargo run --bin loomc -- --target gm20b --input runtime/sdk/loom/dinoforge.loom --out ./loom-out --inspect
+
+# Clang C++23 freestanding app compiler (`dinoforge-c++`)
+./tools/dinoforge-c++ --arch aarch64 --profile qemu-aarch64 user/cpp/hello_cpp.cpp -o hello-cpp.elf
+
+# Full OS + Rust #![no_std] kernel, userspace, Loom shaders & /sdk/ bundle
+cargo run -p xtask -- build --profile nintendo-switch-1
+```
+
+See [**`docs/APPS_AND_SERVICES.md`**](docs/APPS_AND_SERVICES.md) for full compiler flags, release SDK usage, and complete Rust / C++23 / UI / Service examples.
 
 ---
 
@@ -94,12 +108,12 @@ One `#![no_std]` compositor and Liquid Glass shell drives every screen size with
 
 | Platform | SoC / CPU | GPU / NPU | Form Factor | Boot Output | Profile |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Apple MacBook Pro (M5 Max)** | 18-core Apple M5 Max (`aarch64`, 16 KiB pages, AIC, DART) | 40-core Apple AGX + 16-core ANE | `desktop` | UEFI ESP (`m1n1` + U-Boot) | [`apple-m5-max.toml`](forge/profiles/apple-m5-max.toml) |
-| **AMD Ryzen AI Max+ PRO 395** | 16C/32T Zen 5 Strix Halo (`x86_64`, AVX-512, x2APIC, AMD-Vi) | Radeon 8060S (`gfx1151`) / RDNA 4 (`gfx1201`) + XDNA 2 NPU | `desktop` | UEFI ESP (`BOOTX64.EFI`) | [`amd-strix-halo-395.toml`](forge/profiles/amd-strix-halo-395.toml) |
-| **Nintendo Switch 1** | 4x Cortex-A57 Tegra X1 (`T210` / `T210B01`, `aarch64`, GICv2) | NVIDIA GM20B Maxwell (`sm_53`, 256 CUDA cores) | `tablet` | Hekate/L4T ARM64 `Image` + UEFI ESP | [`nintendo-switch-1.toml`](forge/profiles/nintendo-switch-1.toml) |
-| **Samsung Galaxy S25 Ultra** (`SM-S938W` / `SM-S938B`) | 8-core Snapdragon 8 Elite (`SM8750-AC` Oryon, `aarch64`, GICv3) | Qualcomm Adreno 830 + Hexagon v79 NPU | `phone` | Android `boot.img` v4 + UEFI ESP | [`samsung-s25-ultra-sm-s938w.toml`](forge/profiles/samsung-s25-ultra-sm-s938w.toml) |
-| **Motorola Edge 70 Fusion** | 8-core Snapdragon 7s Gen 3 (`SM7635`, `aarch64`, GICv3) | Qualcomm Adreno 810 | `phone` | Android `boot.img` v4 + UEFI ESP | [`moto-edge70-fusion.toml`](forge/profiles/moto-edge70-fusion.toml) |
-| **QEMU ARM64 / x86_64 / RISC-V64** | Virtual `cortex-a72` / `x86-64-v3` / `rv64gc` | VirtIO-GPU + `rocjitsu-sim` | `desktop` | UEFI ESP (EDK2 / AAVMF) | [`qemu-aarch64.toml`](forge/profiles/qemu-aarch64.toml), [`qemu-x86_64.toml`](forge/profiles/qemu-x86_64.toml), [`qemu-riscv64.toml`](forge/profiles/qemu-riscv64.toml) |
+| **Apple MacBook Pro (M5 Max)** | 18-core Apple M5 Max (`aarch64`, 16 KiB pages, AIC, DART) | 40-core Apple AGX + 16-core ANE | `desktop` | UEFI ESP (`m1n1` + U-Boot) | [`apple-m5-max.toml`](dinoforge/forge/profiles/apple-m5-max.toml) |
+| **AMD Ryzen AI Max+ PRO 395** | 16C/32T Zen 5 Strix Halo (`x86_64`, AVX-512, x2APIC, AMD-Vi) | Radeon 8060S (`gfx1151`) / RDNA 4 (`gfx1201`) + XDNA 2 NPU | `desktop` | UEFI ESP (`BOOTX64.EFI`) | [`amd-strix-halo-395.toml`](dinoforge/forge/profiles/amd-strix-halo-395.toml) |
+| **Nintendo Switch 1** | 4x Cortex-A57 Tegra X1 (`T210` / `T210B01`, `aarch64`, GICv2) | NVIDIA GM20B Maxwell (`sm_53`, 256 CUDA cores) | `tablet` | Hekate/L4T ARM64 `Image` + UEFI ESP | [`nintendo-switch-1.toml`](dinoforge/forge/profiles/nintendo-switch-1.toml) |
+| **Samsung Galaxy S25 Ultra** (`SM-S938W` / `SM-S938B`) | 8-core Snapdragon 8 Elite (`SM8750-AC` Oryon, `aarch64`, GICv3) | Qualcomm Adreno 830 + Hexagon v79 NPU | `phone` | Android `boot.img` v4 + UEFI ESP | [`samsung-s25-ultra-sm-s938w.toml`](dinoforge/forge/profiles/samsung-s25-ultra-sm-s938w.toml) |
+| **Motorola Edge 70 Fusion** | 8-core Snapdragon 7s Gen 3 (`SM7635`, `aarch64`, GICv3) | Qualcomm Adreno 810 | `phone` | Android `boot.img` v4 + UEFI ESP | [`moto-edge70-fusion.toml`](dinoforge/forge/profiles/moto-edge70-fusion.toml) |
+| **QEMU ARM64 / x86_64 / RISC-V64** | Virtual `cortex-a72` / `x86-64-v3` / `rv64gc` | VirtIO-GPU + `rocjitsu-sim` | `desktop` | UEFI ESP (EDK2 / AAVMF) | [`qemu-aarch64.toml`](dinoforge/forge/profiles/qemu-aarch64.toml), [`qemu-x86_64.toml`](dinoforge/forge/profiles/qemu-x86_64.toml), [`qemu-riscv64.toml`](dinoforge/forge/profiles/qemu-riscv64.toml) |
 
 > **Note on Samsung Galaxy S25 Ultra:** North American `SM-S938W` units ship with a locked S-Boot bootloader; the international `SM-S938B` shares identical `SM8750-AC` silicon and boots the generated AOSP `boot.img` v4 image when unlocked.
 
