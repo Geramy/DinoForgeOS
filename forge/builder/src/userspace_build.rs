@@ -154,11 +154,49 @@ pub fn build_userspace_and_binfs(
         &mut pack_entries,
     )?;
 
+    // 2g. Stage OS API / C & C++23 SDK headers, Loom shader source & examples onto `/sdk/`
+    stage_sdk_and_sources(repo_root, generated_include_dir, &mut pack_entries);
+
     let binfs_pack = serialize_binfs_pack(&pack_entries);
     Ok(UserspaceArtifacts {
         init_elf,
         binfs_pack,
     })
+}
+
+fn stage_sdk_and_sources(
+    repo_root: &Path,
+    generated_include_dir: &Path,
+    pack_entries: &mut Vec<(String, Vec<u8>)>,
+) {
+    let generated_devices_hpp = generated_include_dir.join("dinoforge/devices.hpp");
+    if let Ok(bytes) = fs::read(&generated_devices_hpp) {
+        pack_entries.push(("sdk/include/dinoforge/devices.hpp".to_string(), bytes));
+    }
+
+    let sdk_files: &[(&str, &str)] = &[
+        ("runtime/sdk/libdino/include/libdino.h", "sdk/include/libdino.h"),
+        (
+            "runtime/sdk/libdino/include/dinoforge/firefox_posix.h",
+            "sdk/include/dinoforge/firefox_posix.h",
+        ),
+        ("runtime/sdk/cpp/include/dinoforge/abi.h", "sdk/include/dinoforge/abi.h"),
+        ("runtime/sdk/cpp/include/dinoforge/core.hpp", "sdk/include/dinoforge/core.hpp"),
+        ("runtime/sdk/cpp/include/dinoforge/dma.hpp", "sdk/include/dinoforge/dma.hpp"),
+        ("runtime/sdk/cpp/include/dinoforge/fs.hpp", "sdk/include/dinoforge/fs.hpp"),
+        ("runtime/sdk/cpp/include/dinoforge/accel.hpp", "sdk/include/dinoforge/accel.hpp"),
+        ("runtime/sdk/libdino/src/crt0.c", "sdk/src/crt0.c"),
+        ("runtime/sdk/libdino/src/libdino.c", "sdk/src/libdino.c"),
+        ("runtime/sdk/libdino/src/firefox_posix.c", "sdk/src/firefox_posix.c"),
+        ("runtime/sdk/loom/dinoforge.loom", "sdk/loom/dinoforge.loom"),
+        ("user/cpp/hello_cpp.cpp", "sdk/examples/hello_cpp.cpp"),
+    ];
+
+    for (src_rel, dst_path) in sdk_files {
+        if let Ok(bytes) = fs::read(repo_root.join(src_rel)) {
+            pack_entries.push(((*dst_path).to_string(), bytes));
+        }
+    }
 }
 
 fn serialize_binfs_pack(entries: &[(String, Vec<u8>)]) -> Vec<u8> {

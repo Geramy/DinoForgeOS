@@ -108,9 +108,97 @@ jobs:
           path: release-dist/${{ matrix.profile }}/*
           if-no-files-found: error
 
+  build-sdk-and-sources:
+    name: Build Compilers, SDK & Full Source Bundle
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Clang / LLD
+        run: sudo apt-get update && sudo apt-get install -y clang lld
+
+      - name: Install Rust nightly toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly
+          components: rust-src, llvm-tools-preview
+          targets: x86_64-unknown-uefi, x86_64-unknown-none, aarch64-unknown-uefi, aarch64-unknown-none
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release loomc compiler and xtask builder
+        run: cargo build --release --bin loomc --bin xtask
+
+      - name: Package DinoForgeOS SDK (loomc, C++23 wrapper, Rust/C++ OS API, sources & docs)
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-dist/sdk
+          SDK_STAGE="release-dist/sdk-stage/dinoforge-sdk-${RELEASE_TAG}"
+          mkdir -p \
+            "${SDK_STAGE}/bin" \
+            "${SDK_STAGE}/include/dinoforge" \
+            "${SDK_STAGE}/src/libdino" \
+            "${SDK_STAGE}/targets" \
+            "${SDK_STAGE}/rust-crates/dinoforge/runtime" \
+            "${SDK_STAGE}/rust-crates/runtime" \
+            "${SDK_STAGE}/loom" \
+            "${SDK_STAGE}/examples" \
+            "${SDK_STAGE}/docs"
+
+          # Host compilers & tooling
+          cp target/release/loomc "${SDK_STAGE}/bin/loomc"
+          cp target/release/xtask "${SDK_STAGE}/bin/xtask"
+          cp tools/dinoforge-c++ "${SDK_STAGE}/bin/dinoforge-c++"
+          chmod +x "${SDK_STAGE}/bin/loomc" "${SDK_STAGE}/bin/xtask" "${SDK_STAGE}/bin/dinoforge-c++"
+
+          # C & C++23 OS API headers & freestanding libdino sources
+          cp runtime/sdk/libdino/include/libdino.h "${SDK_STAGE}/include/"
+          cp runtime/sdk/libdino/include/dinoforge/*.h "${SDK_STAGE}/include/dinoforge/"
+          cp runtime/sdk/cpp/include/dinoforge/* "${SDK_STAGE}/include/dinoforge/"
+          cp runtime/sdk/libdino/src/* "${SDK_STAGE}/src/libdino/"
+
+          # Rust & Clang target specs + linker scripts
+          cp rust-toolchain.toml "${SDK_STAGE}/targets/"
+          cp user/init/linker.ld "${SDK_STAGE}/targets/user-linker.ld"
+          cp ports/firefox/targets/*.json "${SDK_STAGE}/targets/"
+
+          # Full Rust OS API crate sources (abi, loom-gfx, syslib, loom-rt, loom-ui)
+          cp -R dinoforge/runtime/abi "${SDK_STAGE}/rust-crates/dinoforge/runtime/"
+          cp -R dinoforge/runtime/loom-gfx "${SDK_STAGE}/rust-crates/dinoforge/runtime/"
+          cp -R runtime/syslib "${SDK_STAGE}/rust-crates/runtime/"
+          cp -R runtime/loom-rt "${SDK_STAGE}/rust-crates/runtime/"
+          cp -R runtime/loom-ui "${SDK_STAGE}/rust-crates/runtime/"
+          find "${SDK_STAGE}/rust-crates" -type d -name target -exec rm -rf {} +
+
+          # Loom sources, examples, and developer documentation
+          cp runtime/sdk/loom/dinoforge.loom "${SDK_STAGE}/loom/"
+          cp user/cpp/hello_cpp.cpp "${SDK_STAGE}/examples/"
+          cp runtime/sdk/cpp/examples/hello_files.cpp "${SDK_STAGE}/examples/"
+          cp user/bin/src/bin/cat.rs user/bin/src/bin/desktop.rs user/bin/src/bin/userd.rs "${SDK_STAGE}/examples/"
+          cp docs/*.md README.md AGENTS.md CLAUDE.md "${SDK_STAGE}/docs/"
+
+          tar -czf "release-dist/sdk/dinoforge-sdk-linux-x86_64-${RELEASE_TAG}.tar.gz" -C release-dist/sdk-stage "dinoforge-sdk-${RELEASE_TAG}"
+
+          # Full combined source tarball (including dinoforge/ kernel submodule)
+          tar --exclude='.git' --exclude='target' --exclude='**/target' --exclude='release-dist' \
+            -czf "release-dist/sdk/dinoforge-full-source-${RELEASE_TAG}.tar.gz" .
+
+          ls -lh release-dist/sdk
+
+      - name: Upload SDK and full source artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-sdk-and-sources
+          path: release-dist/sdk/*
+          if-no-files-found: error
+
   publish-release:
     name: Publish GitHub Release
-    needs: build-platforms
+    needs: [build-platforms, build-sdk-and-sources]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
