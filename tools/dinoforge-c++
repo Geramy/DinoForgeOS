@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# dinoforge-c++ — Cross-compile standalone C/C++23 ELF64 binaries for DinoForgeOS using Clang + lld
+# Usage: ./tools/dinoforge-c++ --profile qemu-x86_64 input.cpp -o output.elf
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+PROFILE="qemu-x86_64"
+ARCH=""
+OUT="a.out"
+SRCS=()
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --profile) PROFILE="$2"; shift 2 ;;
+        --arch) ARCH="$2"; shift 2 ;;
+        -o) OUT="$2"; shift 2 ;;
+        *) SRCS+=("$1"); shift ;;
+    esac
+done
+
+if [[ -z "$ARCH" ]]; then
+    if [[ "$PROFILE" == *aarch64* || "$PROFILE" == *apple* ]]; then
+        ARCH="aarch64"
+    elif [[ "$PROFILE" == *riscv64* ]]; then
+        ARCH="riscv64"
+    else
+        ARCH="x86_64"
+    fi
+fi
+
+TARGET="${ARCH}-unknown-none-elf"
+GEN_INC="${REPO_ROOT}/target/forge/${PROFILE}/generated/include"
+SDK_INC="${REPO_ROOT}/runtime/sdk/cpp/include"
+LIBDINO_INC="${REPO_ROOT}/runtime/sdk/libdino/include"
+LINKER="${REPO_ROOT}/user/init/linker.ld"
+LLD="$(command -v ld.lld || echo /opt/homebrew/bin/ld.lld)"
+
+TMPDIR_BUILD="$(mktemp -d)"
+trap 'rm -rf "$TMPDIR_BUILD"' EXIT
+
+clang --target="$TARGET" -ffreestanding -fno-pic -fno-pie -fno-stack-protector -Os \
+    -I"$GEN_INC" -I"$SDK_INC" -I"$LIBDINO_INC" \
+    -c "${REPO_ROOT}/runtime/sdk/libdino/src/crt0.c" -o "${TMPDIR_BUILD}/crt0.o"
+
+clang --target="$TARGET" -ffreestanding -fno-pic -fno-pie -fno-stack-protector -Os \
+    -I"$GEN_INC" -I"$SDK_INC" -I"$LIBDINO_INC" \
+    -c "${REPO_ROOT}/runtime/sdk/libdino/src/libdino.c" -o "${TMPDIR_BUILD}/libdino.o"
+
+OBJS=("${TMPDIR_BUILD}/crt0.o" "${TMPDIR_BUILD}/libdino.o")
+idx=0
+for src in "${SRCS[@]}"; do
+    obj="${TMPDIR_BUILD}/src_${idx}.o"
+    clang++ --target="$TARGET" -std=c++23 -ffreestanding -fno-exceptions -fno-rtti \
+        -fno-pic -fno-pie -fno-stack-protector -Os \
+        -I"$GEN_INC" -I"$SDK_INC" -I"$LIBDINO_INC" \
+        -c "$src" -o "$obj"
+    OBJS+=("$obj")
+    idx=$((idx + 1))
+done
+
+"$LLD" -T "$LINKER" --gc-sections -o "$OUT" "${OBJS[@]}"
+echo "[dinoforge-c++] Built ${OUT} (${TARGET}, profile=${PROFILE})"

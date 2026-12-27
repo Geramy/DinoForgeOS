@@ -1,0 +1,8 @@
+[package]
+name = "runtime-syslib"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+runtime-abi = { path = "../../dinoforge/runtime/abi" }

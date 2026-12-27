@@ -1,0 +1,4 @@
+[submodule "dinoforge"]
+	path = dinoforge
+	url = https://github.com/Geramy/DinoForge.git
+	branch = main

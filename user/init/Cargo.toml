@@ -1,0 +1,21 @@
+[package]
+name = "dinoforge-init"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace]
+
+[dependencies]
+runtime-abi = { path = "../../dinoforge/runtime/abi" }
+runtime-loom-rt = { path = "../../runtime/loom-rt" }
+runtime-syslib = { path = "../../runtime/syslib" }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[profile.dev]
+panic = "abort"

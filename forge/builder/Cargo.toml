@@ -1,0 +1,10 @@
+[package]
+name = "forge-builder"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+forge-codegen = { path = "../../dinoforge/forge/codegen" }
+forge-manifest = { path = "../../dinoforge/forge/manifest" }

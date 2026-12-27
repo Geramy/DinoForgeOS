@@ -1,0 +1,32 @@
+// DinoForgeOS Host & Accelerator Standard Library for ROCm/HRX Loom
+//
+// Install-time `forge/builder` lowers `@df.*` intrinsics directly to `runtime/abi` syscalls
+// (`SyscallNr::FsOpen..FsList`, `VmoCreate`, `CoreLeaseAcquire`, `AccelMapVmo`, `AccelSubmit`)
+// and compiles `@kernel` functions natively for each target in `machine.toml` (`gfx1151`,
+// `gfx1201`, `xdna2`, `apple-m5-max-gpu`, `x86_64-znver5`, `aarch64-apple-m5`).
+
+module dinoforge.std;
+
+// --- DinoFS File I/O Intrinsics ---
+extern "dinoforge" {
+    fn @df.file_open(path_ptr: *const u8, path_len: u64, flags: u64) -> i64;
+    fn @df.file_read(cap: u32, buf_ptr: *mut u8, buf_len: u64, offset: u64) -> i64;
+    fn @df.file_write(cap: u32, buf_ptr: *const u8, buf_len: u64) -> i64;
+    fn @df.file_close(cap: u32) -> i64;
+    fn @df.file_stat(path_ptr: *const u8, path_len: u64, out_stat: *mut u8) -> i64;
+
+    // --- Core Pinning, VMO & Accelerator Dispatch ---
+    fn @df.core_lease_exclusive(core_class: u32) -> i64;
+    fn @df.vmo_create(size_bytes: u64) -> i64;
+    fn @df.accel_map_vmo(vmo_cap: u32, writable: u64) -> i64;
+    fn @df.accel_submit(queue_id: u16, cmd_iova: u64, cmd_len: u32) -> i64;
+}
+
+// Example Loom GPU/NPU compute kernel lowered at install time to native HSACO / M5 GPU ISA:
+@kernel(targets = ["gfx1151", "gfx1201", "apple-m5-max-gpu"])
+fn saxpy(n: u32, alpha: f32, x: global *const f32, y: global *mut f32) {
+    let tid = @loom.global_id_x();
+    if tid < n {
+        y[tid] = alpha * x[tid] + y[tid];
+    }
+}

@@ -1,0 +1,12 @@
+[package]
+name = "xtask"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+forge-builder = { path = "../forge/builder" }
+forge-manifest = { path = "../dinoforge/forge/manifest" }
+forge-probe = { path = "../dinoforge/forge/probe" }

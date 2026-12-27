@@ -1,0 +1,76 @@
+[package]
+name = "dinoforge-bin"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+runtime-abi = { path = "../../dinoforge/runtime/abi" }
+runtime-loom-gfx = { path = "../../dinoforge/runtime/loom-gfx" }
+runtime-loom-rt = { path = "../../runtime/loom-rt" }
+runtime-loom-ui = { path = "../../runtime/loom-ui" }
+runtime-syslib = { path = "../../runtime/syslib" }
+
+[[bin]]
+name = "ls"
+path = "src/bin/ls.rs"
+
+[[bin]]
+name = "cat"
+path = "src/bin/cat.rs"
+
+[[bin]]
+name = "netstat"
+path = "src/bin/netstat.rs"
+
+[[bin]]
+name = "dhcp"
+path = "src/bin/dhcp.rs"
+
+[[bin]]
+name = "ping"
+path = "src/bin/ping.rs"
+
+[[bin]]
+name = "dma-gpu"
+path = "src/bin/dma_gpu.rs"
+
+[[bin]]
+name = "desktop"
+path = "src/bin/desktop.rs"
+
+[[bin]]
+name = "curl"
+path = "src/bin/curl.rs"
+
+[[bin]]
+name = "userd"
+path = "src/bin/userd.rs"
+
+[[bin]]
+name = "sessiond"
+path = "src/bin/sessiond.rs"
+
+[[bin]]
+name = "demo-app"
+path = "src/bin/demo_app.rs"
+
+[[bin]]
+name = "auto-app"
+path = "src/bin/auto_app.rs"
+
+[[bin]]
+name = "gpu-test"
+path = "src/bin/gpu_test.rs"
+
+[[bin]]
+name = "firefox"
+path = "src/bin/firefox.rs"
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
