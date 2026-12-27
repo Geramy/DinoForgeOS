@@ -1,0 +1,88 @@
+name: DinoForgeOS CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  tests:
+    name: Workspace, UI, Runtime & Firefox Port Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Clang / LLD
+        run: sudo apt-get update && sudo apt-get install -y clang lld
+
+      - name: Install Rust nightly toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly
+          components: rust-src, llvm-tools-preview
+          targets: x86_64-unknown-uefi, x86_64-unknown-none, aarch64-unknown-uefi, aarch64-unknown-none
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run DinoForge submodule tests (-D warnings)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --manifest-path dinoforge/Cargo.toml
+
+      - name: Run DinoForgeOS workspace tests (-D warnings)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test
+
+      - name: Run Loom-UI & Loom-RT tests (-D warnings)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          cargo test --manifest-path runtime/loom-ui/Cargo.toml
+          cargo test --manifest-path runtime/loom-rt/Cargo.toml
+
+      - name: Compile and run Firefox Gecko port C++20/C tests
+        run: |
+          clang -std=c11 -Wall -Wextra -Werror -I runtime/sdk/libdino/include -c runtime/sdk/libdino/src/firefox_posix.c -o /tmp/firefox_posix.o
+          clang++ -std=c++20 -Wall -Wextra -Werror -I runtime/sdk/libdino/include -I ports/firefox/widget/dinoforge ports/firefox/widget/dinoforge/nsDinoforgeWidget.cpp ports/firefox/tests/test_firefox_port.cpp /tmp/firefox_posix.o -o /tmp/test_firefox_port
+          /tmp/test_firefox_port
+
+  build-profiles:
+    name: Build Profile (${{ matrix.profile }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        profile:
+          - qemu-x86_64
+          - qemu-aarch64
+          - amd-strix-halo-395
+          - apple-m5-max
+          - nintendo-switch-1
+          - samsung-s25-ultra-sm-s938w
+          - moto-edge70-fusion
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Clang / LLD
+        run: sudo apt-get update && sudo apt-get install -y clang lld
+
+      - name: Install Rust nightly toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly
+          components: rust-src, llvm-tools-preview
+          targets: x86_64-unknown-uefi, x86_64-unknown-none, aarch64-unknown-uefi, aarch64-unknown-none
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build ${{ matrix.profile }} kernel & OS ESP
+        run: cargo run -p xtask -- build --profile "${{ matrix.profile }}"

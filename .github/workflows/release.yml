@@ -1,0 +1,143 @@
+name: Release Kernel & OS Images
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-platforms:
+    name: Build ${{ matrix.profile }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        profile:
+          - nintendo-switch-1
+          - apple-m5-max
+          - amd-strix-halo-395
+          - samsung-s25-ultra-sm-s938w
+          - moto-edge70-fusion
+          - qemu-aarch64
+          - qemu-x86_64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Clang, LLD, and Zip
+        run: sudo apt-get update && sudo apt-get install -y clang lld zip
+
+      - name: Install Rust nightly toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly
+          components: rust-src, llvm-tools-preview
+          targets: x86_64-unknown-uefi, x86_64-unknown-none, aarch64-unknown-uefi, aarch64-unknown-none
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build ${{ matrix.profile }}
+        run: cargo run -p xtask -- build --profile "${{ matrix.profile }}"
+
+      - name: Package release assets for ${{ matrix.profile }}
+        env:
+          PROFILE: ${{ matrix.profile }}
+        run: |
+          set -euo pipefail
+          OUT="release-dist/${PROFILE}"
+          SRC="target/forge/${PROFILE}"
+          mkdir -p "$OUT"
+
+          # 1. Standalone specialized kernel ELF
+          cp "${SRC}/esp/EFI/DINOFORGE/KERNEL.ELF" "${OUT}/dinoforge-${PROFILE}-kernel.elf"
+
+          # 2. Full staged UEFI ESP + userspace BINFS archive
+          tar -czf "${OUT}/dinoforge-${PROFILE}-esp.tar.gz" -C "${SRC}/esp" .
+
+          # 3. Android boot.img v4 (Snapdragon phones & QEMU ARM64)
+          if [ -f "${SRC}/dinoforge-${PROFILE}-boot.img" ]; then
+            cp "${SRC}/dinoforge-${PROFILE}-boot.img" "${OUT}/dinoforge-${PROFILE}-boot.img"
+          fi
+
+          # 4. Nintendo Switch 1 Hekate / U-Boot UEFI SD-card bundle
+          if [ "${PROFILE}" = "nintendo-switch-1" ] && [ -f "${SRC}/dinoforge-${PROFILE}-Image" ]; then
+            cp "${SRC}/dinoforge-${PROFILE}-Image" "${OUT}/dinoforge-${PROFILE}-Image"
+            STAGE="$(mktemp -d)"
+            cp -R "${SRC}/esp/." "${STAGE}/"
+            mkdir -p "${STAGE}/switchroot/dinoforge" "${STAGE}/bootloader/ini"
+            cp "${SRC}/dinoforge-${PROFILE}-Image" "${STAGE}/switchroot/dinoforge/Image"
+            printf '%s\n' \
+              "[DinoForgeOS (Tegra X1)]" \
+              "l4t=1" \
+              "boot_prefixes=switchroot/dinoforge/" \
+              "id=DFOS01" \
+              "icon=bootloader/res/icon_switch.bmp" \
+              "logopath=bootloader/bootlogo.bmp" \
+              "r2p_action=self" \
+              > "${STAGE}/bootloader/ini/dinoforge.ini"
+            printf '%s\n' \
+              "DinoForgeOS — Nintendo Switch 1 (HAC-001 T210 / Mariko T210B01) Bundle" \
+              "=====================================================================" \
+              "- Recommended boot path: Switch U-Boot UEFI -> EFI/BOOT/BOOTAA64.EFI -> KERNEL.ELF" \
+              "- Includes Tablet UI (form_factor = \"tablet\") and Loom Maxwell sm_53 (gm20b) shaders." \
+              "- Hekate l4t entry template included in bootloader/ini/dinoforge.ini." \
+              > "${STAGE}/README-SWITCH1.txt"
+            (cd "${STAGE}" && zip -rq "${GITHUB_WORKSPACE}/${OUT}/dinoforge-${PROFILE}-sdcard.zip" .)
+            rm -rf "${STAGE}"
+          fi
+
+          ls -lh "${OUT}"
+
+      - name: Upload platform release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.profile }}
+          path: release-dist/${{ matrix.profile }}/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-platforms
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: all-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd all-assets
+          sha256sum * | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" all-assets/* --clobber
+          else
+            gh release create "${RELEASE_TAG}" all-assets/* \
+              --title "DinoForgeOS ${RELEASE_TAG}" \
+              --generate-notes
+          fi
