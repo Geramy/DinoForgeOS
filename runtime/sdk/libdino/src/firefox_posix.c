@@ -5,6 +5,9 @@
  *  - Native DinoForgeOS ELF64 (`x86_64-unknown-none`, `aarch64-unknown-none`) using `df_syscall6`
  *  - Host verification (`-DDF_HOST_TEST`) using deterministic host test hooks
  */
+#if defined(DF_HOST_TEST) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include <dinoforge/firefox_posix.h>
 
 #ifdef DF_HOST_TEST
