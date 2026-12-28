@@ -727,23 +727,171 @@ fn run_modern_shell(w: u32, h: u32, mode_override: Option<ShellMode>) -> ! {
                     url_copy[..ulen].copy_from_slice(&url.as_bytes()[..ulen]);
                     let ustr = core::str::from_utf8(&url_copy[..ulen]).unwrap_or("");
                     let _ = writeln!(out, "[firefox] Necko GET {}", ustr);
-                    if ustr.contains("10.0.2.100") {
-                        let mut rx = [0u8; 160];
-                        let req = b"GET / HTTP/1.0\r\nHost: 10.0.2.100\r\n\r\n";
-                        match runtime_syslib::net::tcp_exchange([10, 0, 2, 100], 80, req, &mut rx) {
-                            Ok(n) if n > 0 => {
-                                let mut sb = FixedBuf::<64>::new();
-                                let _ = write!(sb, "HTTP 200 OK ({} bytes) · Necko TCP Live", n);
-                                shell.set_browser_status(sb.as_str());
-                            }
-                            _ => {
-                                shell.set_browser_status("HTTP ready (connect eth0 / Wi-Fi 7)");
+                    if ustr.starts_with("https://start.dinoforge.os") {
+                        shell.clear_browser_page();
+                        shell.set_browser_status("");
+                    } else {
+                        let stripped = ustr
+                            .strip_prefix("http://")
+                            .or_else(|| ustr.strip_prefix("https://"))
+                            .unwrap_or(ustr);
+                        let (host_port, path) = match stripped.find('/') {
+                            Some(idx) => (&stripped[..idx], &stripped[idx..]),
+                            None => (stripped, "/"),
+                        };
+                        let (host, port) = match host_port.rsplit_once(':') {
+                            Some((h, p)) => (h, p.parse::<u16>().unwrap_or(80)),
+                            None => (host_port, 80u16),
+                        };
+                        // Parse dotted IPv4 or resolve live via RFC 1035 DNS
+                        let mut parsed_ip = [0u8; 4];
+                        let mut parts_ok = 0usize;
+                        for part in host.split('.') {
+                            if parts_ok < 4
+                                && let Ok(v) = part.parse::<u8>()
+                            {
+                                parsed_ip[parts_ok] = v;
+                                parts_ok += 1;
+                            } else {
+                                parts_ok = 99;
+                                break;
                             }
                         }
-                    } else {
-                        let mut sb = FixedBuf::<64>::new();
-                        let _ = write!(sb, "Loaded {} · Gecko/WebRender Ready", ustr);
-                        shell.set_browser_status(sb.as_str());
+                        let ip_res = if parts_ok == 4 {
+                            Ok(parsed_ip)
+                        } else {
+                            runtime_syslib::net::dns_lookup(host)
+                        };
+                        match ip_res {
+                            Ok(ip) => {
+                                let mut req = FixedBuf::<256>::new();
+                                let _ = write!(
+                                    req,
+                                    "GET {} HTTP/1.0\r\nHost: {}\r\nUser-Agent: DinoForge-Firefox/1.0\r\nConnection: close\r\n\r\n",
+                                    path, host
+                                );
+                                let mut rx = [0u8; 2048];
+                                match runtime_syslib::net::tcp_exchange(
+                                    ip,
+                                    port,
+                                    req.as_str().as_bytes(),
+                                    &mut rx,
+                                ) {
+                                    Ok(n) if n > 0 => {
+                                        let raw = core::str::from_utf8(&rx[..n]).unwrap_or("");
+                                        let body = raw
+                                            .find("\r\n\r\n")
+                                            .map(|i| &raw[i + 4..])
+                                            .unwrap_or(raw);
+                                        // Extract <title>...</title> if present
+                                        let title = if let Some(ts) = body.find("<title>") {
+                                            let after = &body[ts + 7..];
+                                            if let Some(te) = after.find("</title>") {
+                                                after[..te].trim()
+                                            } else {
+                                                host
+                                            }
+                                        } else {
+                                            host
+                                        };
+                                        // Strip <style>/<script>/HTML tags into clean wrapped text lines
+                                        let mut clean = [0u8; 576];
+                                        let mut clen = 0usize;
+                                        let mut in_tag = false;
+                                        let mut in_skip = false;
+                                        let mut prev_space = true;
+                                        let bbytes = body.as_bytes();
+                                        let mut bi = 0usize;
+                                        while bi < bbytes.len() && clen < clean.len() {
+                                            if !in_tag && bbytes[bi] == b'<' {
+                                                if body[bi..].starts_with("<style")
+                                                    || body[bi..].starts_with("<script")
+                                                    || body[bi..].starts_with("<title")
+                                                {
+                                                    in_skip = true;
+                                                } else if body[bi..].starts_with("</style")
+                                                    || body[bi..].starts_with("</script")
+                                                    || body[bi..].starts_with("</title")
+                                                {
+                                                    in_skip = false;
+                                                }
+                                                in_tag = true;
+                                                bi += 1;
+                                                continue;
+                                            }
+                                            if in_tag {
+                                                if bbytes[bi] == b'>' {
+                                                    in_tag = false;
+                                                    if !prev_space && clen < clean.len() {
+                                                        clean[clen] = b' ';
+                                                        clen += 1;
+                                                        prev_space = true;
+                                                    }
+                                                }
+                                                bi += 1;
+                                                continue;
+                                            }
+                                            if !in_skip {
+                                                let c = bbytes[bi];
+                                                if c == b' ' || c == b'\n' || c == b'\r' || c == b'\t' {
+                                                    if !prev_space && clen < clean.len() {
+                                                        clean[clen] = b' ';
+                                                        clen += 1;
+                                                        prev_space = true;
+                                                    }
+                                                } else if c >= 0x20 && c < 0x7F {
+                                                    clean[clen] = c;
+                                                    clen += 1;
+                                                    prev_space = false;
+                                                }
+                                            }
+                                            bi += 1;
+                                        }
+                                        let text = core::str::from_utf8(&clean[..clen])
+                                            .unwrap_or("")
+                                            .trim();
+                                        let mut lines: [&str; 8] = [""; 8];
+                                        let mut lcount = 0usize;
+                                        let mut rem = text;
+                                        while !rem.is_empty() && lcount < 8 {
+                                            let max_w = 64;
+                                            let take = if rem.len() <= max_w {
+                                                rem.len()
+                                            } else {
+                                                rem[..max_w].rfind(' ').unwrap_or(max_w)
+                                            };
+                                            lines[lcount] = rem[..take].trim();
+                                            lcount += 1;
+                                            rem = rem[take..].trim_start();
+                                        }
+                                        let mut sb = FixedBuf::<64>::new();
+                                        let _ = write!(
+                                            sb,
+                                            "HTTP 200 OK · {}.{}.{}.{} · {}B · Necko Live",
+                                            ip[0], ip[1], ip[2], ip[3], n
+                                        );
+                                        shell.set_browser_page(
+                                            sb.as_str(),
+                                            title,
+                                            &lines[..lcount.max(1)],
+                                        );
+                                        let _ = writeln!(
+                                            out,
+                                            "[firefox] Rendered '{}' ({}B from {}.{}.{}.{})",
+                                            title, n, ip[0], ip[1], ip[2], ip[3]
+                                        );
+                                    }
+                                    _ => {
+                                        shell.clear_browser_page();
+                                        shell.set_browser_status("HTTP timeout (check eth0 / Wi-Fi)");
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                shell.clear_browser_page();
+                                shell.set_browser_status("DNS lookup failed (check network)");
+                            }
+                        }
                     }
                     shell.dirty_layers = DIRTY_ALL;
                     dirty_scene = true;

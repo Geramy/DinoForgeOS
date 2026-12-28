@@ -11,8 +11,8 @@ use runtime_abi::syscall::{GFX_OP_CIRCLE, GFX_OP_ICON, ICON_BROWSER, LoomGfxCmd}
 
 pub(crate) const BROWSER_BOOKMARKS: [(&str, &str); 3] = [
     ("Start", "https://start.dinoforge.os"),
-    ("HTTP Demo", "http://10.0.2.100/"),
-    ("Mozilla", "https://www.mozilla.org"),
+    ("example.com", "http://example.com/"),
+    ("Local HTTP", "http://10.0.2.100/"),
 ];
 
 impl DinoShell {
@@ -89,6 +89,42 @@ impl DinoShell {
         };
         draw_card(f, page, 14, 0x0B1326EC, 0x080F1EEC);
 
+        if self.browser_page_line_count > 0 {
+            // Render live fetched webpage HTML content!
+            if self.browser_status_len > 0 {
+                let st = core::str::from_utf8(&self.browser_status[..self.browser_status_len])
+                    .unwrap_or("");
+                f.push_text(page.x + 14, page.y + 10, 0x34D399FF, 11, true, st);
+            }
+            let doc_card = Rect {
+                x: page.x + 10,
+                y: page.y + 32,
+                w: page.w.saturating_sub(20),
+                h: page.h.saturating_sub(42),
+            };
+            draw_card(f, doc_card, 12, 0xF8FAFCFF, 0xE2E8F0FF);
+            let title = if self.browser_page_title_len > 0 {
+                core::str::from_utf8(&self.browser_page_title[..self.browser_page_title_len])
+                    .unwrap_or("Web Page")
+            } else {
+                "Web Page"
+            };
+            f.push_text(doc_card.x + 16, doc_card.y + 14, 0x0F172AFF, 18, true, title);
+            let mut ly = doc_card.y + 44;
+            for i in 0..self.browser_page_line_count {
+                if ly + 20 > doc_card.y + doc_card.h {
+                    break;
+                }
+                let line = core::str::from_utf8(
+                    &self.browser_page_lines[i][..self.browser_page_line_lens[i]],
+                )
+                .unwrap_or("");
+                f.push_text(doc_card.x + 16, ly, 0x334155FF, 13, false, line);
+                ly += 22;
+            }
+            return;
+        }
+
         if self.browser_status_len > 0 {
             let st = core::str::from_utf8(&self.browser_status[..self.browser_status_len])
                 .unwrap_or("");
@@ -108,17 +144,17 @@ impl DinoShell {
                 0x94A3B8FF,
                 12,
                 false,
-                "Gecko + SpiderMonkey + WebRender Native Port Host",
+                "Gecko + SpiderMonkey + WebRender-on-Loom Native Host",
             );
         }
 
         // Porting Subsystem Live Matrix
         let rows: [(&str, &str, bool); 5] = [
-            ("libdino POSIX / mmap W^X", "Ready (64B VMO)", true),
-            ("Pthreads + Kernel Futex", "Ready (TLS + Wait)", true),
-            ("Necko TCP/DNS + VPP", "Ready (Live Net)", true),
-            ("WebRender -> Loom GPU", "Bridge Active", true),
-            ("Gecko libxul Cross-Build", "Stage 2 (mozconfig)", false),
+            ("DfWindowHandle + Loom-UI", "Ready (Zero-Copy VMO)", true),
+            ("WebRender -> Loom Shaders", "5 Shaders · 5 GPU ISAs", true),
+            ("libdino epoll + W^X + dlopen", "Ready (64B VMO)", true),
+            ("Necko Live DNS + TCP/HTTP", "Ready (Public Internet)", true),
+            ("ld-dino DT_RELR + Bloom", "Ready (AArch64/x86_64)", true),
         ];
         let mut ry = page.y + 62;
         for (name, status, ready) in rows {

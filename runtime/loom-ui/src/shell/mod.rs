@@ -510,6 +510,11 @@ pub struct DinoShell {
     pub(crate) browser_url_len: usize,
     pub(crate) browser_status: [u8; 64],
     pub(crate) browser_status_len: usize,
+    pub(crate) browser_page_title: [u8; 64],
+    pub(crate) browser_page_title_len: usize,
+    pub(crate) browser_page_lines: [[u8; 72]; 8],
+    pub(crate) browser_page_line_lens: [usize; 8],
+    pub(crate) browser_page_line_count: usize,
 
     // Desktop multi-window Z-order stack (last visible entry = top-most active window)
     pub windows: [ShellWindow; MAX_SHELL_WINDOWS],
@@ -765,6 +770,11 @@ impl DinoShell {
             browser_url_len: 0,
             browser_status: [0; 64],
             browser_status_len: 0,
+            browser_page_title: [0; 64],
+            browser_page_title_len: 0,
+            browser_page_lines: [[0; 72]; 8],
+            browser_page_line_lens: [0; 8],
+            browser_page_line_count: 0,
             windows,
             win_count: 2,
             external_windows: ExternalWindowHost::new(),
@@ -963,6 +973,22 @@ impl DinoShell {
 
     pub fn set_browser_status(&mut self, status: &str) {
         self.browser_status_len = copy_str(status, &mut self.browser_status);
+    }
+
+    pub fn clear_browser_page(&mut self) {
+        self.browser_page_title_len = 0;
+        self.browser_page_line_count = 0;
+    }
+
+    pub fn set_browser_page(&mut self, status: &str, title: &str, lines: &[&str]) {
+        self.browser_status_len = copy_str(status, &mut self.browser_status);
+        self.browser_page_title_len = copy_str(title, &mut self.browser_page_title);
+        self.browser_page_line_count = 0;
+        for &line in lines.iter().take(self.browser_page_lines.len()) {
+            let idx = self.browser_page_line_count;
+            self.browser_page_line_lens[idx] = copy_str(line, &mut self.browser_page_lines[idx]);
+            self.browser_page_line_count += 1;
+        }
     }
 
     pub fn setup_country_name(&self) -> &'static str {
