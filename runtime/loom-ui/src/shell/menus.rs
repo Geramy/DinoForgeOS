@@ -41,6 +41,9 @@ impl DinoShell {
     }
 
     pub fn active_menu_rect(&self) -> Option<Rect> {
+        if self.pending_consent.is_some() {
+            return Some(self.consent_modal_rect());
+        }
         match self.open_menu {
             MenuOpen::None => None,
             MenuOpen::DinoMenu => Some(self.dino_menu_rect()),
@@ -49,6 +52,10 @@ impl DinoShell {
     }
 
     pub(crate) fn draw_active_menu<'a>(&'a self, f: &mut ModernFrame<'a>) {
+        if self.pending_consent.is_some() {
+            self.draw_consent_modal(f);
+            return;
+        }
         match self.open_menu {
             MenuOpen::None => {}
             MenuOpen::DinoMenu => self.draw_dino_menu(f),

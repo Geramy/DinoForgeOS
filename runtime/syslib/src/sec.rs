@@ -150,4 +150,35 @@ pub mod perm {
         };
         if r < 0 { Err(r) } else { Ok(()) }
     }
+
+    pub fn poll_pending() -> Option<runtime_abi::syscall::PendingConsentAbi> {
+        let mut out = runtime_abi::syscall::PendingConsentAbi::empty();
+        let r = unsafe {
+            syscall6(
+                SyscallNr::PermPollPending,
+                &mut out as *mut runtime_abi::syscall::PendingConsentAbi as u64,
+                0,
+                0,
+                0,
+                0,
+                0,
+            )
+        };
+        if r == 1 { Some(out) } else { None }
+    }
+
+    pub fn decide(req_id: u32, approve: bool) -> Result<bool, isize> {
+        let r = unsafe {
+            syscall6(
+                SyscallNr::PermDecide,
+                req_id as u64,
+                approve as u64,
+                0,
+                0,
+                0,
+                0,
+            )
+        };
+        if r < 0 { Err(r) } else { Ok(r != 0) }
+    }
 }

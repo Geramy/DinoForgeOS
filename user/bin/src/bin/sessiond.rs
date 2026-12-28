@@ -535,6 +535,156 @@ fn load_lock_pin_config(shell: &mut DinoShell) -> bool {
     }
 }
 
+/// Performs a live DNS + TCP HTTP fetch for the Firefox UI window.
+/// If the kernel sandbox intercepts the network syscall and bubbles up a consent prompt
+/// (`Err(-11)` / `Errno::Again`), returns `Err(-11)` so `sessiond` surfaces the Liquid Glass
+/// Permission Consent Modal without any silent auto-approval.
+fn execute_browser_fetch(shell: &mut DinoShell, out: &mut Console, ustr: &str) -> Result<(), isize> {
+    if ustr.starts_with("https://start.dinoforge.os") {
+        shell.clear_browser_page();
+        shell.set_browser_status("");
+        return Ok(());
+    }
+    let stripped = ustr
+        .strip_prefix("http://")
+        .or_else(|| ustr.strip_prefix("https://"))
+        .unwrap_or(ustr);
+    let (host_port, path) = match stripped.find('/') {
+        Some(idx) => (&stripped[..idx], &stripped[idx..]),
+        None => (stripped, "/"),
+    };
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().unwrap_or(80)),
+        None => (host_port, 80u16),
+    };
+    let mut parsed_ip = [0u8; 4];
+    let mut parts_ok = 0usize;
+    for part in host.split('.') {
+        if parts_ok < 4
+            && let Ok(v) = part.parse::<u8>()
+        {
+            parsed_ip[parts_ok] = v;
+            parts_ok += 1;
+        } else {
+            parts_ok = 99;
+            break;
+        }
+    }
+    let ip = if parts_ok == 4 {
+        parsed_ip
+    } else {
+        match runtime_syslib::net::dns_lookup(host) {
+            Ok(ip) => ip,
+            Err(e) => return Err(e),
+        }
+    };
+    let mut req = FixedBuf::<256>::new();
+    let _ = write!(
+        req,
+        "GET {} HTTP/1.0\r\nHost: {}\r\nUser-Agent: DinoForge-Firefox/1.0\r\nConnection: close\r\n\r\n",
+        path, host
+    );
+    let mut rx = [0u8; 2048];
+    match runtime_syslib::net::tcp_exchange(ip, port, req.as_str().as_bytes(), &mut rx) {
+        Ok(n) if n > 0 => {
+            let raw = core::str::from_utf8(&rx[..n]).unwrap_or("");
+            let body = raw.find("\r\n\r\n").map(|i| &raw[i + 4..]).unwrap_or(raw);
+            let title = if let Some(ts) = body.find("<title>") {
+                let after = &body[ts + 7..];
+                if let Some(te) = after.find("</title>") {
+                    after[..te].trim()
+                } else {
+                    host
+                }
+            } else {
+                host
+            };
+            let mut clean = [0u8; 576];
+            let mut clen = 0usize;
+            let mut in_tag = false;
+            let mut in_skip = false;
+            let mut prev_space = true;
+            let bbytes = body.as_bytes();
+            let mut bi = 0usize;
+            while bi < bbytes.len() && clen < clean.len() {
+                if !in_tag && bbytes[bi] == b'<' {
+                    if body[bi..].starts_with("<style")
+                        || body[bi..].starts_with("<script")
+                        || body[bi..].starts_with("<title")
+                    {
+                        in_skip = true;
+                    } else if body[bi..].starts_with("</style")
+                        || body[bi..].starts_with("</script")
+                        || body[bi..].starts_with("</title")
+                    {
+                        in_skip = false;
+                    }
+                    in_tag = true;
+                    bi += 1;
+                    continue;
+                }
+                if in_tag {
+                    if bbytes[bi] == b'>' {
+                        in_tag = false;
+                        if !prev_space && clen < clean.len() {
+                            clean[clen] = b' ';
+                            clen += 1;
+                            prev_space = true;
+                        }
+                    }
+                    bi += 1;
+                    continue;
+                }
+                if !in_skip {
+                    let c = bbytes[bi];
+                    if c == b' ' || c == b'\n' || c == b'\r' || c == b'\t' {
+                        if !prev_space && clen < clean.len() {
+                            clean[clen] = b' ';
+                            clen += 1;
+                            prev_space = true;
+                        }
+                    } else if c >= 0x20 && c < 0x7F {
+                        clean[clen] = c;
+                        clen += 1;
+                        prev_space = false;
+                    }
+                }
+                bi += 1;
+            }
+            let text = core::str::from_utf8(&clean[..clen]).unwrap_or("").trim();
+            let mut lines: [&str; 8] = [""; 8];
+            let mut lcount = 0usize;
+            let mut rem = text;
+            while !rem.is_empty() && lcount < 8 {
+                let max_w = 64;
+                let take = if rem.len() <= max_w {
+                    rem.len()
+                } else {
+                    rem[..max_w].rfind(' ').unwrap_or(max_w)
+                };
+                lines[lcount] = rem[..take].trim();
+                lcount += 1;
+                rem = rem[take..].trim_start();
+            }
+            let mut sb = FixedBuf::<64>::new();
+            let _ = write!(
+                sb,
+                "HTTP 200 OK · {}.{}.{}.{} · {}B · Necko Live",
+                ip[0], ip[1], ip[2], ip[3], n
+            );
+            shell.set_browser_page(sb.as_str(), title, &lines[..lcount.max(1)]);
+            let _ = writeln!(
+                out,
+                "[firefox] Rendered '{}' ({}B from {}.{}.{}.{})",
+                title, n, ip[0], ip[1], ip[2], ip[3]
+            );
+            Ok(())
+        }
+        Err(e) => Err(e),
+        Ok(_) => Err(-16),
+    }
+}
+
 #[inline(never)]
 fn run_modern_shell(w: u32, h: u32, mode_override: Option<ShellMode>) -> ! {
     let mut out = Console;
@@ -566,6 +716,8 @@ fn run_modern_shell(w: u32, h: u32, mode_override: Option<ShellMode>) -> ! {
     shell.dirty_layers = DIRTY_ALL;
     shell.full_damage = true;
     let _ = sync_retained_layers(&mut shell, false);
+    let mut pending_fetch_url = [0u8; 64];
+    let mut pending_fetch_len = 0usize;
 
     loop {
         let mut dirty_scene = false;
@@ -727,171 +879,82 @@ fn run_modern_shell(w: u32, h: u32, mode_override: Option<ShellMode>) -> ! {
                     url_copy[..ulen].copy_from_slice(&url.as_bytes()[..ulen]);
                     let ustr = core::str::from_utf8(&url_copy[..ulen]).unwrap_or("");
                     let _ = writeln!(out, "[firefox] Necko GET {}", ustr);
-                    if ustr.starts_with("https://start.dinoforge.os") {
-                        shell.clear_browser_page();
-                        shell.set_browser_status("");
-                    } else {
-                        let stripped = ustr
-                            .strip_prefix("http://")
-                            .or_else(|| ustr.strip_prefix("https://"))
-                            .unwrap_or(ustr);
-                        let (host_port, path) = match stripped.find('/') {
-                            Some(idx) => (&stripped[..idx], &stripped[idx..]),
-                            None => (stripped, "/"),
-                        };
-                        let (host, port) = match host_port.rsplit_once(':') {
-                            Some((h, p)) => (h, p.parse::<u16>().unwrap_or(80)),
-                            None => (host_port, 80u16),
-                        };
-                        // Parse dotted IPv4 or resolve live via RFC 1035 DNS
-                        let mut parsed_ip = [0u8; 4];
-                        let mut parts_ok = 0usize;
-                        for part in host.split('.') {
-                            if parts_ok < 4
-                                && let Ok(v) = part.parse::<u8>()
-                            {
-                                parsed_ip[parts_ok] = v;
-                                parts_ok += 1;
-                            } else {
-                                parts_ok = 99;
-                                break;
-                            }
-                        }
-                        let ip_res = if parts_ok == 4 {
-                            Ok(parsed_ip)
-                        } else {
-                            runtime_syslib::net::dns_lookup(host)
-                        };
-                        match ip_res {
-                            Ok(ip) => {
-                                let mut req = FixedBuf::<256>::new();
-                                let _ = write!(
-                                    req,
-                                    "GET {} HTTP/1.0\r\nHost: {}\r\nUser-Agent: DinoForge-Firefox/1.0\r\nConnection: close\r\n\r\n",
-                                    path, host
-                                );
-                                let mut rx = [0u8; 2048];
-                                match runtime_syslib::net::tcp_exchange(
-                                    ip,
-                                    port,
-                                    req.as_str().as_bytes(),
-                                    &mut rx,
-                                ) {
-                                    Ok(n) if n > 0 => {
-                                        let raw = core::str::from_utf8(&rx[..n]).unwrap_or("");
-                                        let body = raw
-                                            .find("\r\n\r\n")
-                                            .map(|i| &raw[i + 4..])
-                                            .unwrap_or(raw);
-                                        // Extract <title>...</title> if present
-                                        let title = if let Some(ts) = body.find("<title>") {
-                                            let after = &body[ts + 7..];
-                                            if let Some(te) = after.find("</title>") {
-                                                after[..te].trim()
-                                            } else {
-                                                host
-                                            }
-                                        } else {
-                                            host
-                                        };
-                                        // Strip <style>/<script>/HTML tags into clean wrapped text lines
-                                        let mut clean = [0u8; 576];
-                                        let mut clen = 0usize;
-                                        let mut in_tag = false;
-                                        let mut in_skip = false;
-                                        let mut prev_space = true;
-                                        let bbytes = body.as_bytes();
-                                        let mut bi = 0usize;
-                                        while bi < bbytes.len() && clen < clean.len() {
-                                            if !in_tag && bbytes[bi] == b'<' {
-                                                if body[bi..].starts_with("<style")
-                                                    || body[bi..].starts_with("<script")
-                                                    || body[bi..].starts_with("<title")
-                                                {
-                                                    in_skip = true;
-                                                } else if body[bi..].starts_with("</style")
-                                                    || body[bi..].starts_with("</script")
-                                                    || body[bi..].starts_with("</title")
-                                                {
-                                                    in_skip = false;
-                                                }
-                                                in_tag = true;
-                                                bi += 1;
-                                                continue;
-                                            }
-                                            if in_tag {
-                                                if bbytes[bi] == b'>' {
-                                                    in_tag = false;
-                                                    if !prev_space && clen < clean.len() {
-                                                        clean[clen] = b' ';
-                                                        clen += 1;
-                                                        prev_space = true;
-                                                    }
-                                                }
-                                                bi += 1;
-                                                continue;
-                                            }
-                                            if !in_skip {
-                                                let c = bbytes[bi];
-                                                if c == b' ' || c == b'\n' || c == b'\r' || c == b'\t' {
-                                                    if !prev_space && clen < clean.len() {
-                                                        clean[clen] = b' ';
-                                                        clen += 1;
-                                                        prev_space = true;
-                                                    }
-                                                } else if c >= 0x20 && c < 0x7F {
-                                                    clean[clen] = c;
-                                                    clen += 1;
-                                                    prev_space = false;
-                                                }
-                                            }
-                                            bi += 1;
-                                        }
-                                        let text = core::str::from_utf8(&clean[..clen])
-                                            .unwrap_or("")
-                                            .trim();
-                                        let mut lines: [&str; 8] = [""; 8];
-                                        let mut lcount = 0usize;
-                                        let mut rem = text;
-                                        while !rem.is_empty() && lcount < 8 {
-                                            let max_w = 64;
-                                            let take = if rem.len() <= max_w {
-                                                rem.len()
-                                            } else {
-                                                rem[..max_w].rfind(' ').unwrap_or(max_w)
-                                            };
-                                            lines[lcount] = rem[..take].trim();
-                                            lcount += 1;
-                                            rem = rem[take..].trim_start();
-                                        }
-                                        let mut sb = FixedBuf::<64>::new();
-                                        let _ = write!(
-                                            sb,
-                                            "HTTP 200 OK · {}.{}.{}.{} · {}B · Necko Live",
-                                            ip[0], ip[1], ip[2], ip[3], n
-                                        );
-                                        shell.set_browser_page(
-                                            sb.as_str(),
-                                            title,
-                                            &lines[..lcount.max(1)],
-                                        );
-                                        let _ = writeln!(
-                                            out,
-                                            "[firefox] Rendered '{}' ({}B from {}.{}.{}.{})",
-                                            title, n, ip[0], ip[1], ip[2], ip[3]
-                                        );
-                                    }
-                                    _ => {
-                                        shell.clear_browser_page();
-                                        shell.set_browser_status("HTTP timeout (check eth0 / Wi-Fi)");
-                                    }
+                    match execute_browser_fetch(&mut shell, &mut out, ustr) {
+                        Ok(()) => {}
+                        Err(-11) => {
+                            // Kernel intercepted the network syscall and bubbled a consent prompt!
+                            pending_fetch_url[..ulen].copy_from_slice(&url_copy[..ulen]);
+                            pending_fetch_len = ulen;
+                            if let Some(req) = perm::poll_pending() {
+                                let alen = (req.app_id_len as usize).min(req.app_id.len());
+                                let app_raw =
+                                    core::str::from_utf8(&req.app_id[..alen]).unwrap_or("app");
+                                let mut app_lbl = FixedBuf::<32>::new();
+                                if app_raw == "sessiond" {
+                                    let _ = write!(app_lbl, "Firefox (sessiond)");
+                                } else {
+                                    let _ = write!(app_lbl, "App: {}", app_raw);
                                 }
-                            }
-                            Err(_) => {
-                                shell.clear_browser_page();
-                                shell.set_browser_status("DNS lookup failed (check network)");
+                                let cap_lbl = match req.perm_kind {
+                                    runtime_abi::syscall::PERM_KIND_NET => {
+                                        "Network Access (Live DNS & TCP/HTTP)"
+                                    }
+                                    runtime_abi::syscall::PERM_KIND_DEVICE => {
+                                        "Hardware Device DMA Access"
+                                    }
+                                    runtime_abi::syscall::PERM_KIND_PATH => {
+                                        "Filesystem Path Access"
+                                    }
+                                    _ => "Protected System Capability",
+                                };
+                                let mut detail = FixedBuf::<64>::new();
+                                let _ = write!(detail, "Requested while opening {}", ustr);
+                                shell.show_consent_prompt(
+                                    req.req_id,
+                                    app_lbl.as_str(),
+                                    cap_lbl,
+                                    detail.as_str(),
+                                );
+                                let _ = writeln!(
+                                    out,
+                                    "[ui/perm] Showing Sandbox Consent Modal for req_id={} app={} ({})",
+                                    req.req_id, app_raw, ustr
+                                );
                             }
                         }
+                        Err(-1) => {
+                            shell.clear_browser_page();
+                            shell.set_browser_status("Network access denied by sandbox policy");
+                        }
+                        Err(_) => {
+                            shell.clear_browser_page();
+                            shell.set_browser_status("Network unavailable (check eth0 / Wi-Fi)");
+                        }
+                    }
+                    shell.dirty_layers = DIRTY_ALL;
+                    dirty_scene = true;
+                }
+                ShellAction::DecideConsent { req_id, approve } => {
+                    let rc = perm::decide(req_id, approve);
+                    let _ = writeln!(
+                        out,
+                        "[ui/perm] User decision for req_id={} -> approve={} (kernel={:?})",
+                        req_id, approve, rc
+                    );
+                    if approve && pending_fetch_len > 0 {
+                        let mut retry = [0u8; 64];
+                        let rlen = pending_fetch_len;
+                        retry[..rlen].copy_from_slice(&pending_fetch_url[..rlen]);
+                        pending_fetch_len = 0;
+                        let rstr = core::str::from_utf8(&retry[..rlen]).unwrap_or("");
+                        if let Err(e) = execute_browser_fetch(&mut shell, &mut out, rstr) {
+                            let _ = writeln!(out, "[firefox] Retry after approval err={}", e);
+                            shell.set_browser_status("Fetch failed after approval");
+                        }
+                    } else if !approve {
+                        pending_fetch_len = 0;
+                        shell.clear_browser_page();
+                        shell.set_browser_status("Network access denied by user");
                     }
                     shell.dirty_layers = DIRTY_ALL;
                     dirty_scene = true;

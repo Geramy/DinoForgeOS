@@ -247,7 +247,14 @@ impl DinoShell {
             return self.handle_lock_press(x, y);
         }
 
-        // 0. Full-Screen OOBE Setup Walkthrough mode
+        // 0. Blocking Sandbox Permission Consent Modal takes highest priority above all windows!
+        if self.pending_consent.is_some() {
+            if let Some(act) = self.handle_consent_click(x, y) {
+                return act;
+            }
+        }
+
+        // 0b. Full-Screen OOBE Setup Walkthrough mode
         if self.oobe_fullscreen {
             if self.osk_visible && contains(self.osk_rect(), x, y) {
                 self.swipe_active = true;

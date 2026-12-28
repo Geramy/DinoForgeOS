@@ -9,6 +9,7 @@
 //! - `shell::apps::*` — 10 focused first-class applications
 
 pub mod apps;
+pub mod consent_modal;
 pub mod dock;
 pub mod input;
 pub mod installed_apps;
@@ -22,6 +23,7 @@ pub mod tablet_view;
 pub mod window_handle;
 
 pub use apps::settings::{AppPermEntry, AutoLockTimeout, SettingsCategory, UserProfileEntry};
+pub use consent_modal::ConsentPromptState;
 pub use installed_apps::{InstalledAppSlot, MAX_DOCK_INSTALLED, MAX_INSTALLED_APPS};
 pub use lock_screen::{PIN_DIGITS, decode_hex, derive_pin_verifier, encode_hex};
 pub use menus::MenuOpen;
@@ -373,6 +375,8 @@ pub enum ShellAction<'a> {
     RunAttestation,
     RevokeAppPerm(&'a str),
     FetchUrl(&'a str),
+    /// User explicitly approved or denied a kernel `PendingConsentQueue` prompt.
+    DecideConsent { req_id: u32, approve: bool },
     /// Launches a dynamically discovered application binary (`exec_path`, e.g. `"/apps/demo/app"`).
     LaunchApp(&'a str),
 }
@@ -521,6 +525,8 @@ pub struct DinoShell {
     pub win_count: usize,
     /// Native OS window handles for external client applications (e.g. Firefox).
     pub external_windows: ExternalWindowHost,
+    /// Active blocking Liquid Glass Sandbox Permission Consent modal (`PendingConsentQueue`).
+    pub pending_consent: Option<ConsentPromptState>,
     pub(crate) dragging_win: Option<usize>,
     pub(crate) drag_off_x: i32,
     pub(crate) drag_off_y: i32,
@@ -778,6 +784,7 @@ impl DinoShell {
             windows,
             win_count: 2,
             external_windows: ExternalWindowHost::new(),
+            pending_consent: None,
             dragging_win: None,
             drag_off_x: 0,
             drag_off_y: 0,
