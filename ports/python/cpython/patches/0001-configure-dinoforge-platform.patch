@@ -1,0 +1,94 @@
+From: DinoForgeOS Engineering <dev@dinoforge.os>
+Subject: [PATCH 1/3] configure.ac: recognize *-unknown-dinoforge target with ld-dino DT_RELR
+
+Adds native target triple detection (`*-*-dinoforge*`) for CPython 3.13:
+- Sets `ac_sys_system=DinoForge`, `MACHDEP="dinoforge"`, `sys.platform == "dinoforge"`.
+- Configures `LDSHARED="clang -shared -Wl,--pack-dyn-relocs=relr"` and `CCSHARED="-fPIC"`
+  so C-extension `.so` modules emit compact `DT_RELR` relative relocations and GNU hash
+  Bloom tables for O(1) loading in DinoForgeOS `ld-dino`.
+- Enables `posix_spawn` (`TaskSpawnEx`) and `df_epoll_*` readiness polling.
+
+--- a/configure.ac
++++ b/configure.ac
+@@ -365,6 +365,9 @@ then
+ 	*-*-wasi*)
+ 	    ac_sys_system=WASI
+ 	    ;;
++	*-*-dinoforge*)
++	    ac_sys_system=DinoForge
++	    ;;
+ 	*)
+ 		# for now, limit cross builds to known configurations
+ 		MACHDEP="unknown"
+@@ -426,6 +429,9 @@ if test "$cross_compiling" = yes; then
+ 	*-*-wasi*)
+ 		_host_cpu=$host_cpu
+ 		;;
++	*-*-dinoforge*)
++		_host_cpu=$host_cpu
++		;;
+ 	*)
+ 		# for now, limit cross builds to known configurations
+ 		MACHDEP="unknown"
+@@ -525,6 +531,10 @@ if test -z "$MACHDEP"
+ then
+     # avoid using uname for cross builds
+     if test "$cross_compiling" = yes; then
++        case "$host" in
++        *-*-dinoforge*)
++            ac_sys_system=DinoForge ;;
++        esac
+         # ac_sys_system and ac_sys_release are used for setting
+         # a lot of different things including 'define_xopen_source'
+         # in the case statement below.
+@@ -550,6 +560,7 @@ then
+ 	linux*) MACHDEP="linux";;
+ 	cygwin*) MACHDEP="cygwin";;
+ 	darwin*) MACHDEP="darwin";;
++	dinoforge*) MACHDEP="dinoforge";;
+ 	'')	MACHDEP="unknown";;
+     esac
+ fi
+@@ -1012,6 +1023,11 @@ AC_CACHE_CHECK([for multiarch], [ac_cv_platform_triplet], [
+     *-*-wasi*)
+       PLATFORM_TRIPLET="${host_cpu}-wasi"
+       ;;
++    *-*-dinoforge*)
++      PLATFORM_TRIPLET="${host_cpu}-unknown-dinoforge"
++      MULTIARCH="${host_cpu}-dinoforge"
++      AC_DEFINE([__dinoforge__], [1], [Define when building for DinoForgeOS.])
++      ;;
+   esac
+ ])
+ 
+@@ -3492,6 +3508,14 @@ then
+ 		BLDSHARED='$(CC) -shared'
+ 		LDCXXSHARED='$(CXX) -shared'
+ 		;;
++	DinoForge*)
++		# DinoForgeOS ld-dino dynamic linker supports DT_RELR + GNU hash O(1) Bloom lookup.
++		LDSHARED='clang -shared -Wl,--pack-dyn-relocs=relr -Wl,--hash-style=gnu'
++		BLDSHARED='clang -shared -Wl,--pack-dyn-relocs=relr -Wl,--hash-style=gnu'
++		LDCXXSHARED='clang++ -shared -Wl,--pack-dyn-relocs=relr -Wl,--hash-style=gnu'
++		CCSHARED="-fPIC"
++		LINKFORSHARED="-Wl,-export-dynamic -Wl,--pack-dyn-relocs=relr"
++		;;
+ 	*)
+ 		LDSHARED="ld"
+ 		BLDSHARED="ld"
+@@ -4785,6 +4809,15 @@ AS_CASE([$ac_sys_system],
+   [Linux*|GNU*], [
+     AC_DEFINE([HAVE_EPOLL], [1], [Define if you have the 'epoll' functions.])
+   ],
++  [DinoForge*], [
++    AC_DEFINE([HAVE_EPOLL], [1], [Define if you have the DinoForgeOS df_epoll functions.])
++    AC_DEFINE([HAVE_EPOLL_CREATE1], [1], [Define if you have df_epoll_create1.])
++    AC_DEFINE([HAVE_POSIX_SPAWN], [1], [Define if you have DinoForgeOS TaskSpawnEx posix_spawn.])
++    AC_DEFINE([HAVE_POSIX_SPAWNP], [1], [Define if you have DinoForgeOS TaskSpawnEx posix_spawnp.])
++    AC_DEFINE([HAVE_DLOPEN], [1], [Define if you have ld-dino dlopen.])
++    AC_DEFINE([DINOFORGE_ZERO_FORK_SPAWN], [1], [Route subprocess to TaskSpawnEx without fork().])
++    DYNLOADFILE="dynload_shlib.o"
++  ],
+ )
+ 
+ AC_MSG_CHECKING([for --with-pydebug])

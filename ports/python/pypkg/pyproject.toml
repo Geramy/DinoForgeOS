@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dinoforge-loom"
+version = "0.1.0"
+description = "DinoForgeOS zero-copy VMO tensor & GIL-free async Loom GPU/NPU compute bridge for CPython 3.13"
+requires-python = ">=3.13"
+license = { text = "Apache-2.0 OR MIT" }
+authors = [{ name = "DinoForgeOS Contributors" }]
+keywords = ["dinoforgeos", "loom", "gpu", "npu", "zero-copy", "ai", "compute"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["dinoforge*"]

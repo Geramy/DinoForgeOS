@@ -2,3 +2,11 @@
 	path = dinoforge
 	url = https://github.com/Geramy/DinoForge.git
 	branch = main
+[submodule "ports/firefox"]
+	path = ports/firefox
+	url = https://github.com/Geramy/dinoforge-firefox.git
+	branch = main
+[submodule "ports/vscode"]
+	path = ports/vscode
+	url = https://github.com/Geramy/dinoforge-vscode.git
+	branch = main

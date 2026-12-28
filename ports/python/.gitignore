@@ -1,0 +1,9 @@
+target/
+dinoforge-loom-py/target/
+__pycache__/
+*.pyc
+*.o
+*.a
+*.so
+*.dylib
+.DS_Store

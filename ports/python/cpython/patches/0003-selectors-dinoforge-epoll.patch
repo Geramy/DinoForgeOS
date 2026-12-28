@@ -1,0 +1,68 @@
+From: DinoForgeOS Engineering <dev@dinoforge.os>
+Subject: [PATCH 3/3] selectors/selectmodule: bind EpollSelector directly to df_epoll_* for asyncio
+
+Routes CPython's `select.epoll` and `selectors.EpollSelector` (used by `asyncio`'s default
+event loop) directly to DinoForgeOS `df_epoll_create1`, `df_epoll_ctl`, and `df_epoll_wait`
+with full GIL release during blocking kernel waits.
+
+--- a/Modules/selectmodule.c
++++ b/Modules/selectmodule.c
+@@ -57,7 +57,18 @@
+ #endif
+ 
+ #ifdef HAVE_EPOLL
++#  if defined(__dinoforge__)
++#    include <dinoforge/epoll.h>
++#    define PY_DF_EPOLL_CREATE1(flags)              df_epoll_create1(flags)
++#    define PY_DF_EPOLL_CTL(epfd, op, fd, ev)       df_epoll_ctl(epfd, op, fd, ev)
++#    define PY_DF_EPOLL_WAIT(epfd, evs, maxev, to)  df_epoll_wait(epfd, evs, maxev, to)
++#  else
++#    include <sys/epoll.h>
++#    define PY_DF_EPOLL_CREATE1(flags)              epoll_create1(flags)
++#    define PY_DF_EPOLL_CTL(epfd, op, fd, ev)       epoll_ctl(epfd, op, fd, ev)
++#    define PY_DF_EPOLL_WAIT(epfd, evs, maxev, to)  epoll_wait(epfd, evs, maxev, to)
++#  endif
+ #endif
+ 
+@@ -1415,7 +1426,7 @@ newPyEpoll_Object(PyTypeObject *type, int sizehint, Py_SOCKET_T fd)
+     if (fd == -1) {
+         Py_BEGIN_ALLOW_THREADS
+ #ifdef HAVE_EPOLL_CREATE1
+-        self->epfd = epoll_create1(EPOLL_CLOEXEC);
++        self->epfd = PY_DF_EPOLL_CREATE1(EPOLL_CLOEXEC);
+ #else
+         self->epfd = epoll_create(sizehint);
+ #endif
+@@ -1512,7 +1523,7 @@ pyepoll_internal_ctl(int epfd, int op, PyObject *pfd, unsigned int events)
+     ev.events = events;
+ 
+     Py_BEGIN_ALLOW_THREADS
+-    result = epoll_ctl(epfd, op, fd, &ev);
++    result = PY_DF_EPOLL_CTL(epfd, op, fd, &ev);
+     Py_END_ALLOW_THREADS
+     if (result < 0) {
+         PyErr_SetFromErrno(PyExc_OSError);
+@@ -1626,7 +1637,7 @@ select_epoll_poll_impl(pyepollObject *self, PyObject *timeout_obj,
+         }
+ 
+         Py_BEGIN_ALLOW_THREADS
+-        nfds = epoll_wait(self->epfd, evs, maxevents, ms);
++        nfds = PY_DF_EPOLL_WAIT(self->epfd, evs, maxevents, ms);
+         Py_END_ALLOW_THREADS
+ 
+         if (errno != EINTR) {
+--- a/Lib/selectors.py
++++ b/Lib/selectors.py
+@@ -608,7 +608,10 @@ def _can_use(method):
+ 
+ # Choose the best implementation, roughly:
+ #    epoll|kqueue|devpoll > poll > select.
+ # select() also can't accept a FD > FD_SETSIZE (usually around 1024)
+-if _can_use('kqueue'):
++if sys.platform == 'dinoforge' and _can_use('epoll'):
++    # Route asyncio directly to DinoForgeOS df_epoll_wait kernel readiness queues.
++    DefaultSelector = EpollSelector
++elif _can_use('kqueue'):
+     DefaultSelector = KqueueSelector
+ elif _can_use('epoll'):
+     DefaultSelector = EpollSelector

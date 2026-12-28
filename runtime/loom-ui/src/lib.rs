@@ -29,9 +29,11 @@ pub use phone::{
 pub use runtime_app_registry as app_registry;
 pub use shell::{
     AppPermEntry, AutoLockTimeout, DIRTY_ALL, DIRTY_DOCK, DIRTY_MENU, DIRTY_OSK, DIRTY_TOPBAR,
-    DinoShell, InstalledAppSlot, LAYER_DOCK, LAYER_MENU, LAYER_OSK, LAYER_SHADOW_PAD,
-    LAYER_TOPBAR, LAYER_WIN_BASE, MAX_DOCK_INSTALLED, MAX_INSTALLED_APPS, MAX_MODERN_CMDS,
-    MAX_MODERN_TEXTS, MAX_SHELL_WINDOWS, MAX_TOTAL_LAYERS, MenuOpen, ModernFrame, NearbyPeerEntry,
-    PIN_DIGITS, PowerProfile, SettingsCategory, ShellAction, ShellApp, ShellMode, ShellWindow,
-    StyledTextSpan, UserProfileEntry, decode_hex, derive_pin_verifier, encode_hex, layer_dirty_bit,
+    DinoShell, EXTERNAL_EVENT_QUEUE_CAP, EXTERNAL_TITLE_MAX, ExternalWindowHost,
+    ExternalWindowSlot, InstalledAppSlot, LAYER_DOCK, LAYER_MENU, LAYER_OSK, LAYER_SHADOW_PAD,
+    LAYER_TOPBAR, LAYER_WIN_BASE, MAX_DOCK_INSTALLED, MAX_EXTERNAL_WINDOWS, MAX_INSTALLED_APPS,
+    MAX_MODERN_CMDS, MAX_MODERN_TEXTS, MAX_SHELL_WINDOWS, MAX_TOTAL_LAYERS, MenuOpen, ModernFrame,
+    NearbyPeerEntry, PIN_DIGITS, PowerProfile, SettingsCategory, ShellAction, ShellApp, ShellMode,
+    ShellWindow, StyledTextSpan, UserProfileEntry, decode_hex, derive_pin_verifier, encode_hex,
+    layer_dirty_bit,
 };

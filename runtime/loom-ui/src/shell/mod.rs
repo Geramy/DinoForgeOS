@@ -19,20 +19,25 @@ pub mod oobe_view;
 pub mod osk;
 pub mod phone_view;
 pub mod tablet_view;
+pub mod window_handle;
 
 pub use apps::settings::{AppPermEntry, AutoLockTimeout, SettingsCategory, UserProfileEntry};
 pub use installed_apps::{InstalledAppSlot, MAX_DOCK_INSTALLED, MAX_INSTALLED_APPS};
 pub use lock_screen::{PIN_DIGITS, decode_hex, derive_pin_verifier, encode_hex};
 pub use menus::MenuOpen;
+pub use window_handle::{
+    EXTERNAL_EVENT_QUEUE_CAP, EXTERNAL_TITLE_MAX, ExternalWindowHost, ExternalWindowSlot,
+    MAX_EXTERNAL_WINDOWS,
+};
 
 use crate::elements::primitives::copy_str;
 use crate::elements::window_chrome::draw_window_chrome;
 use crate::layout::Rect;
 use crate::phone::{CameraMode, PhoneLanguage};
 use runtime_abi::syscall::{
-    GFX_OP_CLEAR_GRADIENT, GFX_OP_LINE, ICON_BROWSER, ICON_CAMERA, ICON_FILES, ICON_MESSAGES,
-    ICON_MONITOR, ICON_NEARBY, ICON_PHONE, ICON_SECURITY, ICON_SETTINGS, ICON_SETUP, ICON_TERMINAL,
-    LoomGfxCmd,
+    DeviceId, GFX_OP_CLEAR_GRADIENT, GFX_OP_LINE, ICON_BROWSER, ICON_CAMERA, ICON_FILES,
+    ICON_MESSAGES, ICON_MONITOR, ICON_NEARBY, ICON_PHONE, ICON_SECURITY, ICON_SETTINGS, ICON_SETUP,
+    ICON_TERMINAL, LoomGfxCmd, WindowHandleAbi, WindowPresentMsg,
 };
 use runtime_loom_gfx::{HardwareSurface, measure_text};
 
@@ -509,6 +514,8 @@ pub struct DinoShell {
     // Desktop multi-window Z-order stack (last visible entry = top-most active window)
     pub windows: [ShellWindow; MAX_SHELL_WINDOWS],
     pub win_count: usize,
+    /// Native OS window handles for external client applications (e.g. Firefox).
+    pub external_windows: ExternalWindowHost,
     pub(crate) dragging_win: Option<usize>,
     pub(crate) drag_off_x: i32,
     pub(crate) drag_off_y: i32,
@@ -760,6 +767,7 @@ impl DinoShell {
             browser_status_len: 0,
             windows,
             win_count: 2,
+            external_windows: ExternalWindowHost::new(),
             dragging_win: None,
             drag_off_x: 0,
             drag_off_y: 0,
@@ -866,11 +874,64 @@ impl DinoShell {
     /// Shows or hides the on-screen keyboard and triggers full keyboard-avoidance reflow.
     pub fn set_osk_visible(&mut self, visible: bool, manual: bool) {
         if self.osk_visible != visible || (visible && manual) {
+            let changed = self.osk_visible != visible;
             self.osk_visible = visible;
             self.osk_pinned_manual = visible && manual;
+            if changed {
+                let osk_h = if visible { self.osk_rect().h } else { 0 };
+                self.external_windows.notify_osk_height(osk_h, visible);
+            }
             self.dirty_layers = DIRTY_ALL;
             self.full_damage = true;
         }
+    }
+
+    /// Allocates a native [`WindowHandleAbi`] for an external application (such as Firefox),
+    /// binding it to an unused retained compositor layer and the active hardware form factor.
+    pub fn allocate_external_window(
+        &mut self,
+        title: &str,
+        width: u32,
+        height: u32,
+        gpu_device_id: DeviceId,
+    ) -> Option<WindowHandleAbi> {
+        let mut chosen_layer = None;
+        for lid in LAYER_WIN_BASE..(LAYER_WIN_BASE + MAX_SHELL_WINDOWS as u32) {
+            let used_by_builtin = self.windows[..self.win_count]
+                .iter()
+                .any(|w| w.open && w.layer_id == lid);
+            let used_by_ext = self.external_windows.find_by_layer(lid).is_some();
+            if !used_by_builtin && !used_by_ext {
+                chosen_layer = Some(lid);
+                break;
+            }
+        }
+        let layer_id = chosen_layer.or_else(|| {
+            (LAYER_WIN_BASE..(LAYER_WIN_BASE + MAX_SHELL_WINDOWS as u32))
+                .find(|&lid| self.external_windows.find_by_layer(lid).is_none())
+        })?;
+
+        let handle = self.external_windows.create_window_handle(
+            title,
+            width,
+            height,
+            layer_id,
+            self.mode,
+            gpu_device_id,
+        )?;
+        self.dirty_layers |= layer_dirty_bit(handle.layer_id);
+        Some(handle)
+    }
+
+    /// Dispatches an external client's [`WindowPresentMsg`] commit into [`Self::external_windows`]
+    /// and flags the corresponding retained compositor layer bit in [`Self::dirty_layers`].
+    pub fn dispatch_external_present(&mut self, present: WindowPresentMsg) -> bool {
+        if !self.external_windows.commit_present(present) {
+            return false;
+        }
+        self.dirty_layers |=
+            layer_dirty_bit(present.layer_id) | self.external_windows.take_dirty_layer_mask();
+        true
     }
 
     /// Computes a window's effective on-screen `Rect` with iOS/Android-style keyboard avoidance:

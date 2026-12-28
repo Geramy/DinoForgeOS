@@ -107,6 +107,73 @@ int df_ipc_channel_create(uint32_t* out_cap);
 int64_t df_ipc_channel_send(uint32_t cap, const void* data, size_t len);
 int64_t df_ipc_channel_recv(uint32_t cap, void* buf, size_t cap_bytes);
 
+/* --- Event Loop Multiplexing (`epoll`) for Gecko nsAppShell / MessagePump --- */
+#define DF_EPOLLIN        0x001u
+#define DF_EPOLLOUT       0x004u
+#define DF_EPOLLERR       0x008u
+#define DF_EPOLLHUP       0x010u
+#define DF_EPOLLET        0x80000000u
+
+#define DF_EPOLL_CTL_ADD  1
+#define DF_EPOLL_CTL_DEL  2
+#define DF_EPOLL_CTL_MOD  3
+#define DF_EPOLL_CLOEXEC  0x80000
+
+typedef union df_epoll_data {
+    void*    ptr;
+    int      fd;
+    uint32_t u32;
+    uint64_t u64;
+} df_epoll_data_t;
+
+typedef struct df_epoll_event {
+    uint32_t        events;
+    uint32_t        _pad;
+    df_epoll_data_t data;
+} df_epoll_event_t;
+
+int df_epoll_create1(int flags);
+int df_epoll_ctl(int epfd, int op, int fd, const df_epoll_event_t* event);
+int df_epoll_wait(int epfd, df_epoll_event_t* events, int maxevents, int timeout_ms);
+int df_epoll_close(int epfd);
+
+/* --- Lightweight Event Signaling (`eventfd`) integrated with `df_epoll_wait` --- */
+#define DF_EFD_SEMAPHORE  0x00001
+#define DF_EFD_NONBLOCK   0x00800
+#define DF_EFD_CLOEXEC    0x80000
+
+int df_eventfd(uint32_t initval, int flags);
+int df_eventfd_write(int efd, uint64_t value);
+int df_eventfd_read(int efd, uint64_t* out_value);
+int df_eventfd_close(int efd);
+
+/* --- Bidirectional IPC Socketpair (`socketpair`) for Gecko IPDL, integrated with `df_epoll_wait` --- */
+#define DF_AF_UNIX        1
+#define DF_SOCK_STREAM    1
+#define DF_SOCK_DGRAM     2
+#define DF_SOCK_SEQPACKET 5
+#define DF_SOCK_NONBLOCK  0x00800
+#define DF_SOCK_CLOEXEC   0x80000
+
+int     df_socketpair(int domain, int type, int protocol, int sv[2]);
+int64_t df_sp_send(int fd, const void* buf, size_t len);
+int64_t df_sp_recv(int fd, void* buf, size_t len);
+int     df_sp_close(int fd);
+
+/* --- Dynamic Module & Built-in Symbol Lookup (`dlopen` / `dlsym` / `dlclose` / `dlerror`) --- */
+#define DF_RTLD_LAZY      0x0001
+#define DF_RTLD_NOW       0x0002
+#define DF_RTLD_LOCAL     0x0000
+#define DF_RTLD_GLOBAL    0x0100
+#define DF_RTLD_DEFAULT   ((void*)0)
+#define DF_RTLD_NEXT      ((void*)(intptr_t)-1)
+
+int         df_dl_register_builtin(const char* lib_name, const char* sym_name, void* addr);
+void*       df_dlopen(const char* filename, int flags);
+void*       df_dlsym(void* handle, const char* symbol);
+int         df_dlclose(void* handle);
+const char* df_dlerror(void);
+
 #ifdef __cplusplus
 }
 #endif

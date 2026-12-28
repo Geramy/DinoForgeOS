@@ -77,6 +77,8 @@ enum df_syscall_nr {
     DF_SYS_ACCEL_MAP_VMO     = 66,
     DF_SYS_ACCEL_SUBMIT      = 67,
 
+    DF_SYS_GFX_BLIT_LAYER    = 76,
+
     DF_SYS_NET_INFO          = 80,
     DF_SYS_NET_DHCP          = 81,
     DF_SYS_NET_PING          = 82,
@@ -103,6 +105,10 @@ enum df_syscall_nr {
     DF_SYS_PERM_CHECK        = 105,
     DF_SYS_PERM_REVOKE_APP   = 106,
 };
+
+#ifndef DF_SYS_GFX_BLIT_LAYER
+#define DF_SYS_GFX_BLIT_LAYER 76
+#endif
 
 enum df_perm_kind {
     DF_PERM_DEVICE = 1,
@@ -201,6 +207,112 @@ typedef struct df_dma_report {
     uint32_t path_kind;
     uint32_t crc32c;
 } df_dma_report_t;
+
+/* Native OS Window Handle & Zero-Copy Dirty-Rect Layer Blit ABI */
+typedef struct df_gfx_surface_blit {
+    uint32_t layer_id;
+    uint32_t src_stride;
+    uint32_t dst_x;
+    uint32_t dst_y;
+    uint32_t width;
+    uint32_t height;
+    uint32_t is_bgr;
+    uint32_t flags;
+    uint64_t src_pixels_va;
+} df_gfx_surface_blit_t;
+
+#ifndef DF_WIN_FLAG_BGR8
+#define DF_WIN_FLAG_BGR8          (1u)
+#endif
+#ifndef DF_WIN_FLAG_LOOM_GPU
+#define DF_WIN_FLAG_LOOM_GPU      (2u)
+#endif
+#ifndef DF_WIN_FLAG_GLASS_CHROME
+#define DF_WIN_FLAG_GLASS_CHROME  (4u)
+#endif
+
+#ifndef WIN_FLAG_BGR8
+#define WIN_FLAG_BGR8             (1u)
+#define WIN_FLAG_LOOM_GPU         (2u)
+#define WIN_FLAG_GLASS_CHROME     (4u)
+#endif
+
+typedef struct df_window_handle {
+    uint32_t window_id;
+    uint32_t layer_id;
+    df_cap_t surface_vmo;
+    df_cap_t event_channel;
+    df_cap_t present_channel;
+    uint32_t gpu_device_id;
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride_pixels;
+    uint32_t scale_milli;
+    uint32_t flags;
+    uint32_t form_factor; /* 0 = Desktop, 1 = Tablet, 2 = Phone */
+} df_window_handle_t;
+
+#ifndef DF_WIN_EV_NONE
+#define DF_WIN_EV_NONE            (0u)
+#define DF_WIN_EV_KEY_CHAR        (1u)
+#define DF_WIN_EV_KEY_ENTER       (2u)
+#define DF_WIN_EV_KEY_BACKSPACE   (3u)
+#define DF_WIN_EV_MOUSE_MOVE      (4u)
+#define DF_WIN_EV_MOUSE_BUTTON    (5u)
+#define DF_WIN_EV_TOUCH_DOWN      (6u)
+#define DF_WIN_EV_TOUCH_MOVE      (7u)
+#define DF_WIN_EV_TOUCH_UP        (8u)
+#define DF_WIN_EV_TOUCH_PINCH     (9u)
+#define DF_WIN_EV_RESIZE          (10u)
+#define DF_WIN_EV_FOCUS           (11u)
+#define DF_WIN_EV_CLOSE           (12u)
+#define DF_WIN_EV_OSK_HEIGHT      (13u)
+#endif
+
+#ifndef WIN_EV_NONE
+#define WIN_EV_NONE               (0u)
+#define WIN_EV_KEY_CHAR           (1u)
+#define WIN_EV_KEY_ENTER          (2u)
+#define WIN_EV_KEY_BACKSPACE      (3u)
+#define WIN_EV_MOUSE_MOVE         (4u)
+#define WIN_EV_MOUSE_BUTTON       (5u)
+#define WIN_EV_TOUCH_DOWN         (6u)
+#define WIN_EV_TOUCH_MOVE         (7u)
+#define WIN_EV_TOUCH_UP           (8u)
+#define WIN_EV_TOUCH_PINCH        (9u)
+#define WIN_EV_RESIZE             (10u)
+#define WIN_EV_FOCUS              (11u)
+#define WIN_EV_CLOSE              (12u)
+#define WIN_EV_OSK_HEIGHT         (13u)
+#endif
+
+typedef struct df_window_event {
+    uint32_t kind;
+    uint32_t window_id;
+    uint32_t a;
+    uint32_t b;
+    uint32_t mods;
+    uint32_t _pad;
+    uint64_t timestamp_ns;
+} df_window_event_t;
+
+typedef struct df_window_present {
+    uint32_t window_id;
+    uint32_t layer_id;
+    uint32_t dmg_x;
+    uint32_t dmg_y;
+    uint32_t dmg_w;
+    uint32_t dmg_h;
+    uint32_t loom_gpu_submitted;
+    uint32_t frame_seq;
+} df_window_present_t;
+
+#if !defined(__cplusplus) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(df_gfx_surface_blit_t) == 40, "df_gfx_surface_blit_t must match Rust GfxSurfaceBlitAbi");
+_Static_assert(sizeof(df_window_handle_t) == 48, "df_window_handle_t must match Rust WindowHandleAbi");
+_Static_assert(sizeof(df_window_event_t) == 32, "df_window_event_t must match Rust WindowEventMsg");
+_Static_assert(sizeof(df_window_present_t) == 32, "df_window_present_t must match Rust WindowPresentMsg");
+#endif
 
 static inline df_ssize_t df_syscall6(
     uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2,

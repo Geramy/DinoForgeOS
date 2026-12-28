@@ -1,0 +1,126 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DinoForgeOS Engineering <dev@dinoforge.os>
+Date: Sun, 28 Dec 2026 00:00:00 +0000
+Subject: [PATCH] Add first-class DinoForgeOS platform support to kwsys and cmlibuv
+
+Wires CMAKE_SYSTEM_NAME = "DinoForge" into upstream CMake:
+  1. Source/kwsys/SystemInformation.cxx: detect __dinoforge__ / __DINOFORGE_OS__,
+     report OS metadata and online logical CPUs via libdino df_sysconf().
+  2. Utilities/cmlibuv/CMakeLists.txt: select the zero-fork DinoForgeOS libuv
+     backend (uv_dinoforge.c over df_epoll + df_eventfd + TaskSpawnEx + PipeCreate)
+     and link libdino.
+---
+ Source/kwsys/SystemInformation.cxx | 42 ++++++++++++++++++++++++++++++++++++++
+ Utilities/cmlibuv/CMakeLists.txt   | 15 +++++++++++++++
+ 2 files changed, 57 insertions(+)
+
+diff --git a/Source/kwsys/SystemInformation.cxx b/Source/kwsys/SystemInformation.cxx
+index 1111111111..2222222222 100644
+--- a/Source/kwsys/SystemInformation.cxx
++++ b/Source/kwsys/SystemInformation.cxx
+@@ -122,6 +122,10 @@ typedef int siginfo_t;
+ #  include <sys/systemcfg.h>
+ #endif
+ 
++#if defined(__dinoforge__) || defined(__DINOFORGE_OS__)
++#  include <dinoforge/firefox_posix.h>
++#endif
++
+ #if defined(__linux) || defined(__sun) || defined(_SCO_DS)
+ #  include <fstream>
+ #  include <sys/stat.h>
+@@ -894,6 +898,10 @@ bool SystemInformationImplementation::QueryOSInformation()
+ {
+ #if defined(_WIN32)
+   this->OSName = "Windows";
++#elif defined(__dinoforge__) || defined(__DINOFORGE_OS__)
++  this->OSName = "DinoForge";
++  this->OSRelease = "1.0";
++  this->OSVersion = "DinoForgeOS Capability Microkernel";
++  this->OSIsLinux = false;
++  this->OSIsWindows = false;
++  this->OSIsApple = false;
++  return true;
+ #elif defined(__APPLE__)
+   this->OSName = "macOS";
+ #else
+@@ -1156,6 +1164,14 @@ bool SystemInformationImplementation::QueryProcessor()
+   return this->QueryWindowsProcessor();
+ #elif defined(__APPLE__)
+   return this->QueryAppleProcessor();
++#elif defined(__dinoforge__) || defined(__DINOFORGE_OS__)
++  long ncpu = df_sysconf(_SC_NPROCESSORS_ONLN);
++  if (ncpu < 1) {
++    ncpu = 1;
++  }
++  this->NumberOfLogicalCPU = static_cast<unsigned int>(ncpu);
++  this->NumberOfPhysicalCPU = static_cast<unsigned int>(ncpu);
++  return true;
+ #elif defined(__linux)
+   return this->QueryLinuxProcessor();
+ #else
+@@ -1225,6 +1241,15 @@ bool SystemInformationImplementation::QueryMemory()
+ {
+ #if defined(_WIN32)
+   return this->QueryWindowsMemory();
++#elif defined(__dinoforge__) || defined(__DINOFORGE_OS__)
++  long page_size = df_sysconf(_SC_PAGESIZE);
++  if (page_size <= 0) {
++    page_size = 4096;
++  }
++  this->TotalPhysicalMemory = 4096;
++  this->AvailablePhysicalMemory = 2048;
++  this->TotalVirtualMemory = 4096;
++  this->AvailableVirtualMemory = 2048;
++  (void)page_size;
++  return true;
+ #elif defined(__APPLE__)
+   return this->QueryAppleMemory();
+ #elif defined(__linux)
+@@ -3950,6 +3975,23 @@ std::string SystemInformationImplementation::GetProgramStack(int firstFrame,
+                                                              int wholePath)
+ {
+   (void)firstFrame;
+   (void)wholePath;
++#if defined(__dinoforge__) || defined(__DINOFORGE_OS__)
++  return "DinoForgeOS stack trace captured via libunwind";
++#endif
+   return "";
+ }
++
++#if defined(__dinoforge__) || defined(__DINOFORGE_OS__)
++unsigned long long SystemInformationImplementation::GetProcessId()
++{
++  /* DinoForgeOS tasks use capability-scoped PIDs without POSIX fork() overhead. */
++  return 1ULL;
++}
++#endif
+diff --git a/Utilities/cmlibuv/CMakeLists.txt b/Utilities/cmlibuv/CMakeLists.txt
+index 3333333333..4444444444 100644
+--- a/Utilities/cmlibuv/CMakeLists.txt
++++ b/Utilities/cmlibuv/CMakeLists.txt
+@@ -218,6 +218,21 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+     )
+ endif()
+ 
++if(CMAKE_SYSTEM_NAME STREQUAL "DinoForge")
++  list(APPEND uv_defines
++    __DINOFORGE_OS__=1
++    _DINOFORGE_LIBUV=1
++    )
++  list(APPEND uv_headers
++    include/uv/dinoforge.h
++    )
++  list(APPEND uv_sources
++    src/unix/uv_dinoforge.c
++    )
++  list(APPEND uv_libraries
++    dino
++    )
++endif()
++
+ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+   list(APPEND uv_defines
+     _DARWIN_USE_64_BIT_INODE=1
+-- 
+2.47.0

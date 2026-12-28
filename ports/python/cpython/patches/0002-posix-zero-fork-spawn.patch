@@ -1,0 +1,90 @@
+From: DinoForgeOS Engineering <dev@dinoforge.os>
+Subject: [PATCH 2/3] posix/subprocess: route child creation to DinoForgeOS TaskSpawnEx (zero-fork)
+
+Linux Python workloads with large AI tensor heaps pay severe page-table copy and TLB
+shootdown penalties during `fork()` in `subprocess.Popen`. On DinoForgeOS (`sys.platform ==
+"dinoforge"`), this patch binds `os.posix_spawn` / `os.posix_spawnp` directly to the kernel
+`TaskSpawnEx` syscall (`df_task_spawn_ex`) and configures `Lib/subprocess.py` to always take
+the zero-fork `posix_spawn` fast path.
+
+--- a/Modules/posixmodule.c
++++ b/Modules/posixmodule.c
+@@ -264,6 +264,10 @@ corresponding Unix manual entries for more information on calls.");
+ #  include <spawn.h>
+ #endif
+ 
++#if defined(__dinoforge__)
++#  include <dinoforge/task_spawn.h>
++#endif
++
+ #ifdef HAVE_SYS_WAIT_H
+ #include <sys/wait.h>           /* For WNOHANG */
+ #endif
+@@ -6685,9 +6689,18 @@ py_posix_spawn(int use_posix_spawnp, PyObject *module, PyObject *path_object,
+     }
+ 
+     Py_BEGIN_ALLOW_THREADS
++#if defined(__dinoforge__)
++    /* DinoForgeOS zero-fork TaskSpawnEx fast path: avoids parent page-table clone
++     * so multi-gigabyte Loom VMO tensor heaps incur zero copy-on-write faults. */
++    err = df_task_spawn_ex(&pid, path->narrow, file_actionsp, attrsp,
++                           argvlist, envlist,
++                           use_posix_spawnp ? DF_SPAWN_SEARCH_PATH : 0u);
++#else
+     err = (use_posix_spawnp ? posix_spawnp : posix_spawn)(
+         &pid, path->narrow, file_actionsp, attrsp, argvlist, envlist
+     );
++#endif
+     Py_END_ALLOW_THREADS
+ 
+     if (err != 0) {
+--- a/Lib/subprocess.py
++++ b/Lib/subprocess.py
+@@ -718,6 +718,12 @@ def _use_posix_spawn():
+     """Check if posix_spawn() can be used for subprocess.
+ 
+     subprocess requires a posix_spawn() implementation that properly reports
+     errors to the parent process, & sets error code 127 on exec() failure.
+     """
++    if sys.platform == "dinoforge":
++        # DinoForgeOS TaskSpawnEx natively supports chdir, fd remapping, env,
++        # and direct error return without ever calling fork().
++        return True
+     if _mswindows or not hasattr(os, 'posix_spawn'):
+         # os.posix_spawn() is not available
+         return False
+@@ -1774,6 +1780,11 @@ class Popen:
+         def _execute_child(self, args, executable, preexec_fn, close_fds,
+                            pass_fds, cwd, env,
+                            startupinfo, creationflags, shell,
+                            p2cread, p2cwrite,
+                            c2pread, c2pwrite,
+                            errread, errwrite,
+                            restore_signals,
+                            gid, gids, uid, umask,
+                            start_new_session, process_group):
+             """Execute program (POSIX version)"""
+@@ -1800,7 +1811,7 @@ class Popen:
+             if (_USE_POSIX_SPAWN
+                     and os.path.dirname(executable)
+                     and preexec_fn is None
+-                    and not close_fds
++                    and (not close_fds or sys.platform == "dinoforge")
+                     and not pass_fds
+                     and cwd is None
+                     and (p2cread == -1 or p2cread > 2)
+@@ -1815,6 +1826,15 @@ class Popen:
+                 self._posix_spawn(args, executable, env, restore_signals,
+                                   p2cread, p2cwrite,
+                                   c2pread, c2pwrite,
+                                   errread, errwrite)
+                 return
++            if sys.platform == "dinoforge" and preexec_fn is None:
++                # Always stay on zero-fork TaskSpawnEx even when cwd/pass_fds are set.
++                self._posix_spawn(args, executable, env, restore_signals,
++                                  p2cread, p2cwrite,
++                                  c2pread, c2pwrite,
++                                  errread, errwrite)
++                return
+ 
+             orig_executable = executable

@@ -1,0 +1,17 @@
+[package]
+name = "dinoforge-loom-py"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+description = "Zero-copy VMO tensor & GIL-free async Loom GPU/NPU compute bridge for DinoForgeOS CPython 3.13"
+
+[lib]
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[features]
+default = ["std"]
+std = []
+
+[dependencies]
+
+[workspace]

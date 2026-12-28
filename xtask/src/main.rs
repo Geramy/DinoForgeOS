@@ -209,9 +209,9 @@ fn run_qemu(
                 .join(&manifest.machine.id)
                 .join("v1-disk.img");
             let need_new_disk = !disk_img.exists()
-                || fs::metadata(&disk_img).map(|m| m.len()).unwrap_or(0) < 4 * 1024 * 1024;
+                || fs::metadata(&disk_img).map(|m| m.len()).unwrap_or(0) < 32 * 1024 * 1024;
             if need_new_disk {
-                let mut img = vec![0u8; 4 * 1024 * 1024];
+                let mut img = vec![0u8; 32 * 1024 * 1024];
                 let sig = b"DINOFS_V1_TEST::DinoForgeOS_Block0";
                 img[..sig.len()].copy_from_slice(sig);
                 fs::write(&disk_img, &img)?;
@@ -291,9 +291,9 @@ fn run_qemu(
                 .join(&manifest.machine.id)
                 .join("v1-disk.img");
             let need_new_disk = !disk_img.exists()
-                || fs::metadata(&disk_img).map(|m| m.len()).unwrap_or(0) < 4 * 1024 * 1024;
+                || fs::metadata(&disk_img).map(|m| m.len()).unwrap_or(0) < 32 * 1024 * 1024;
             if need_new_disk {
-                let mut img = vec![0u8; 4 * 1024 * 1024];
+                let mut img = vec![0u8; 32 * 1024 * 1024];
                 let sig = b"DINOFS_V1_TEST::DinoForgeOS_ARM64";
                 img[..sig.len()].copy_from_slice(sig);
                 fs::write(&disk_img, &img)?;

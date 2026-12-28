@@ -1,0 +1,10 @@
+[package]
+name = "ld-dino"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "High-performance #![no_std] ELF64 dynamic linker for DinoForgeOS with DT_RELR, 64-bit GNU Bloom hash, zero-copy shared VMO segments, and eager W^X RELRO"
+
+[dependencies]
+
+[workspace]
