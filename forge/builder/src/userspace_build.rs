@@ -62,9 +62,10 @@ pub fn build_userspace_and_binfs(
 
     // 2c. Build single `/bin/*` utilities + isolated `/services/*` daemons (zero dual-bin split!)
     let bin_names = [
-        "ls", "cat", "netstat", "dhcp", "ping", "dma-gpu", "desktop", "curl", "gpu-test", "firefox",
+        "ls", "cat", "netstat", "dhcp", "ping", "dma-gpu", "desktop", "curl", "gpu-test",
+        "firefox", "loomc", "svctl",
     ];
-    let service_names = ["userd", "sessiond"];
+    let service_names = ["userd", "sessiond", "serviced"];
     let bin_dir = repo_root.join("user/bin");
     println!("[forge] Building standalone /bin/* ELF64 binaries ({kernel_target})...");
     run_cargo(
@@ -78,7 +79,7 @@ pub fn build_userspace_and_binfs(
             kernel_target,
             "--release",
             "-Z",
-            "build-std=core",
+            "build-std=core,alloc",
             "-Z",
             "build-std-features=compiler-builtins-mem",
             "--target-dir",
@@ -146,6 +147,9 @@ pub fn build_userspace_and_binfs(
         }
     }
 
+    // 2e-ii. Stage default declarative `/config/services/*.toml` units for `/services/serviced` & `/bin/svctl`
+    stage_default_service_units(&mut pack_entries);
+
     // 2f. Stage AMD GPU firmware (`/firmware/amdgpu/*.bin`) + compile Loom GPU code objects (`/sys/loom/<gpu>/*.loom`)
     loom_pipeline::stage_gpu_firmware_and_loom_artifacts(
         repo_root,
@@ -162,6 +166,102 @@ pub fn build_userspace_and_binfs(
         init_elf,
         binfs_pack,
     })
+}
+
+fn stage_default_service_units(pack_entries: &mut Vec<(String, Vec<u8>)>) {
+    const SYSTEM_PUB: &str =
+        "d10f0a9e00000000000000000000000000000000000000000000000000000001";
+
+    let units: [(&str, String); 4] = [
+        (
+            "config/services/userd.toml",
+            format!(
+                concat!(
+                    "# DinoForgeOS Core User & FBE Vault Service\n",
+                    "[service]\n",
+                    "name = \"userd\"\n",
+                    "exec = \"/services/userd\"\n",
+                    "after = []\n",
+                    "power_class = \"critical\"\n",
+                    "restart_policy = \"always\"\n",
+                    "visibility = \"system_only\"\n",
+                    "owner_uid = 0\n",
+                    "publisher_key_sha256 = \"{}\"\n",
+                    "required_caps = 0x01\n",
+                    "cpu_quota_pct = 100\n",
+                    "wake_interval_ms = 500\n",
+                ),
+                SYSTEM_PUB
+            ),
+        ),
+        (
+            "config/services/sessiond.toml",
+            format!(
+                concat!(
+                    "# DinoForgeOS Desktop & Window Compositor Session Daemon\n",
+                    "[service]\n",
+                    "name = \"sessiond\"\n",
+                    "exec = \"/services/sessiond\"\n",
+                    "after = [\"userd\"]\n",
+                    "power_class = \"critical\"\n",
+                    "restart_policy = \"always\"\n",
+                    "visibility = \"same_publisher\"\n",
+                    "owner_uid = 0\n",
+                    "publisher_key_sha256 = \"{}\"\n",
+                    "required_caps = 0x03\n",
+                    "cpu_quota_pct = 100\n",
+                    "wake_interval_ms = 16\n",
+                ),
+                SYSTEM_PUB
+            ),
+        ),
+        (
+            "config/services/indexer.toml",
+            format!(
+                concat!(
+                    "# DinoForgeOS Background Metadata & Semantic Search Indexer\n",
+                    "[service]\n",
+                    "name = \"indexer\"\n",
+                    "exec = \"/services/indexer\"\n",
+                    "after = [\"userd\", \"sessiond\"]\n",
+                    "power_class = \"background\"\n",
+                    "restart_policy = \"on_failure\"\n",
+                    "visibility = \"user_isolated\"\n",
+                    "owner_uid = 1000\n",
+                    "publisher_key_sha256 = \"{}\"\n",
+                    "required_caps = 0x04\n",
+                    "cpu_quota_pct = 80\n",
+                    "wake_interval_ms = 5000\n",
+                ),
+                SYSTEM_PUB
+            ),
+        ),
+        (
+            "config/services/cloudsync.toml",
+            format!(
+                concat!(
+                    "# DinoForgeOS Opportunistic Cloud Backup & Sync Worker (AC-Only)\n",
+                    "[service]\n",
+                    "name = \"cloudsync\"\n",
+                    "exec = \"/services/cloudsync\"\n",
+                    "after = [\"userd\", \"indexer\"]\n",
+                    "power_class = \"opportunistic\"\n",
+                    "restart_policy = \"on_failure\"\n",
+                    "visibility = \"cross_user_prompt\"\n",
+                    "owner_uid = 1000\n",
+                    "publisher_key_sha256 = \"{}\"\n",
+                    "required_caps = 0x0C\n",
+                    "cpu_quota_pct = 60\n",
+                    "wake_interval_ms = 15000\n",
+                ),
+                SYSTEM_PUB
+            ),
+        ),
+    ];
+
+    for (path, body) in units {
+        pack_entries.push((path.to_string(), body.into_bytes()));
+    }
 }
 
 fn stage_sdk_and_sources(

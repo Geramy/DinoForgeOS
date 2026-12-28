@@ -1,7 +1,9 @@
 //! Adaptive Tablet & Touch-Laptop Mode (`ShellMode::Tablet`):
 //! Floating Liquid Glass Navigation Rail (`48x48` touch targets) + Canonical Dual-Pane Split View.
 
-use crate::elements::primitives::{contains, draw_app_squircle, draw_pill};
+use crate::elements::primitives::{
+    contains, draw_app_squircle, draw_installed_app_squircle, draw_pill,
+};
 use crate::layout::Rect;
 use crate::shell::{
     DIRTY_TOPBAR, DinoShell, LAYER_WIN_BASE, ModernFrame, ShellAction, ShellApp, layer_dirty_bit,
@@ -38,6 +40,25 @@ impl DinoShell {
             y: rail.y + 14 + (idx as u32) * 62,
             w: 48,
             h: 48,
+        }
+    }
+
+    /// Rect of a dynamically discovered installed app squircle in the Tablet Navigation Rail,
+    /// returning `None` if the screen is too short to fit it cleanly above the OSK button.
+    pub fn tablet_installed_item_rect(&self, idx: usize) -> Option<Rect> {
+        let rail = self.tablet_rail_rect();
+        let osk = self.tablet_osk_btn_rect();
+        let base_y = rail.y + 14 + (TABLET_RAIL_APPS.len() as u32) * 62 + 12;
+        let y = base_y + (idx as u32) * 56;
+        if y + 48 + 10 <= osk.y {
+            Some(Rect {
+                x: rail.x + 10,
+                y,
+                w: 48,
+                h: 48,
+            })
+        } else {
+            None
         }
     }
 
@@ -123,6 +144,28 @@ impl DinoShell {
                 });
             }
             draw_app_squircle(f, r, app);
+        }
+
+        // Dynamically discovered installed apps inside the Tablet Navigation Rail
+        if self.installed_app_count > 0 && self.tablet_installed_item_rect(0).is_some() {
+            let div_y = rail.y + 14 + (TABLET_RAIL_APPS.len() as u32) * 62 + 2;
+            f.push_cmd(LoomGfxCmd {
+                op: GFX_OP_RECT,
+                x: rail.x + 14,
+                y: div_y,
+                w: rail.w.saturating_sub(28),
+                h: 1,
+                radius: 0,
+                color0: 0xFFFFFF26,
+                color1: 0,
+            });
+            for i in 0..self.installed_app_count {
+                let Some(r) = self.tablet_installed_item_rect(i) else {
+                    break;
+                };
+                let slot = &self.installed_apps[i];
+                draw_installed_app_squircle(f, r, slot.icon_id, slot.accent_rgba);
+            }
         }
 
         // Bottom Swype OSK toggle inside rail
@@ -262,6 +305,13 @@ impl DinoShell {
                     }
                     self.dirty_layers |= DIRTY_TOPBAR | layer_dirty_bit(LAYER_WIN_BASE);
                     return ShellAction::Redraw;
+                }
+            }
+            for i in 0..self.installed_app_count {
+                if let Some(r) = self.tablet_installed_item_rect(i)
+                    && contains(r, x, y)
+                {
+                    return ShellAction::LaunchApp(self.installed_apps[i].exec_path_str());
                 }
             }
             if contains(self.tablet_osk_btn_rect(), x, y) {

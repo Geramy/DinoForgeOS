@@ -12,3 +12,4 @@ path = "src/bin/loomc.rs"
 anyhow.workspace = true
 forge-codegen = { path = "../../dinoforge/forge/codegen" }
 forge-manifest = { path = "../../dinoforge/forge/manifest" }
+runtime-loom-compiler = { path = "../../runtime/loom-compiler" }

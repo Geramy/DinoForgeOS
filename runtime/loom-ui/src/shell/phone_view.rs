@@ -5,7 +5,9 @@
 //! Includes Dynamic Island Live Activity, Expressive Hero Clock, Dual Liquid Glass Widgets,
 //! 4x2 App Squircle Grid, Floating Liquid Glass Mobile Dock, and Home Gesture Bar.
 
-use crate::elements::primitives::{draw_app_squircle, draw_card, draw_pill, draw_progress_bar};
+use crate::elements::primitives::{
+    draw_app_squircle, draw_card, draw_installed_app_squircle, draw_pill, draw_progress_bar,
+};
 use crate::layout::Rect;
 use crate::shell::{DinoShell, ModernFrame, ShellApp};
 use runtime_abi::syscall::{
@@ -324,7 +326,7 @@ impl DinoShell {
                 0x38BDF8FF,
             );
 
-            // 4x2 Continuous-Squircle App Grid
+            // 4x2 Continuous-Squircle App Grid + Row 3 for Dynamically Discovered Installed Apps
             let grid_y = wid.y + wid.h + if native { 36 } else { 22 };
             let row_step = if native { 104 } else { 92 };
             let cell_w = (scr.w.saturating_sub(24)) / 4;
@@ -350,6 +352,35 @@ impl DinoShell {
                     false,
                     app.short_label(),
                 );
+            }
+
+            let dyn_count = self.installed_app_count.min(4);
+            let dyn_row_y = grid_y + 2 * row_step;
+            let mdock_top = scr.y + scr.h.saturating_sub(106);
+            if dyn_count > 0 && dyn_row_y + 82 <= mdock_top {
+                for i in 0..dyn_count {
+                    let slot = &self.installed_apps[i];
+                    let col = i as u32;
+                    let ir = Rect {
+                        x: scr.x + 12 + col * cell_w + (cell_w.saturating_sub(58)) / 2,
+                        y: dyn_row_y,
+                        w: 58,
+                        h: 58,
+                    };
+                    draw_installed_app_squircle(f, ir, slot.icon_id, slot.accent_rgba);
+                    f.push_text_centered(
+                        Rect {
+                            x: scr.x + 12 + col * cell_w,
+                            y: ir.y + 64,
+                            w: cell_w,
+                            h: 16,
+                        },
+                        0xE2E8F0FF,
+                        12,
+                        false,
+                        slot.title_str(),
+                    );
+                }
             }
 
             // Floating Liquid Glass Mobile Dock (4 favorites)

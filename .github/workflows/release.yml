@@ -109,14 +109,25 @@ jobs:
           if-no-files-found: error
 
   build-sdk-and-sources:
-    name: Build Compilers, SDK & Full Source Bundle
-    runs-on: ubuntu-latest
+    name: Build Compilers & SDK (${{ matrix.host_id }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            host_id: linux-x86_64
+            emit_full_source: true
+          - os: macos-latest
+            host_id: macos-arm64
+            emit_full_source: false
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
 
-      - name: Install Clang / LLD
+      - name: Install Clang / LLD (Linux)
+        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y clang lld
 
       - name: Install Rust nightly toolchain
@@ -128,16 +139,25 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build release loomc compiler and xtask builder
+      - name: Build release loomc (all GPU/NPU backends) and xtask builder
         run: cargo build --release --bin loomc --bin xtask
 
-      - name: Package DinoForgeOS SDK (loomc, C++23 wrapper, Rust/C++ OS API, sources & docs)
+      - name: Smoke-test loomc across Mac AGX, Switch 1 Maxwell, AMD RDNA/CDNA & Adreno
+        run: |
+          set -euo pipefail
+          for isa in apple-m5-max-gpu gm20b gfx1151 gfx1201 adreno_830 amd-xdna2 apple-ane; do
+            ./target/release/loomc --target "$isa" --input runtime/sdk/loom/dinoforge.loom --out "/tmp/loom-ci-$isa" --inspect
+          done
+
+      - name: Package DinoForgeOS SDK (${{ matrix.host_id }})
         env:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          HOST_ID: ${{ matrix.host_id }}
+          EMIT_FULL_SOURCE: ${{ matrix.emit_full_source }}
         run: |
           set -euo pipefail
           mkdir -p release-dist/sdk
-          SDK_STAGE="release-dist/sdk-stage/dinoforge-sdk-${RELEASE_TAG}"
+          SDK_STAGE="release-dist/sdk-stage/dinoforge-sdk-${HOST_ID}-${RELEASE_TAG}"
           mkdir -p \
             "${SDK_STAGE}/bin" \
             "${SDK_STAGE}/include/dinoforge" \
@@ -155,23 +175,30 @@ jobs:
           cp tools/dinoforge-c++ "${SDK_STAGE}/bin/dinoforge-c++"
           chmod +x "${SDK_STAGE}/bin/loomc" "${SDK_STAGE}/bin/xtask" "${SDK_STAGE}/bin/dinoforge-c++"
 
-          # C & C++23 OS API headers & freestanding libdino sources
+          # C & C++23 OS API headers & freestanding libdino sources + POSIX sysroot
           cp runtime/sdk/libdino/include/libdino.h "${SDK_STAGE}/include/"
           cp runtime/sdk/libdino/include/dinoforge/*.h "${SDK_STAGE}/include/dinoforge/"
           cp runtime/sdk/cpp/include/dinoforge/* "${SDK_STAGE}/include/dinoforge/"
           cp runtime/sdk/libdino/src/* "${SDK_STAGE}/src/libdino/"
+          if [ -d runtime/sdk/sysroot/include ]; then
+            mkdir -p "${SDK_STAGE}/sysroot"
+            cp -R runtime/sdk/sysroot/include "${SDK_STAGE}/sysroot/"
+          fi
 
-          # Rust & Clang target specs + linker scripts
+          # Rust & Clang target specs + linker scripts + Loom branch manifest
           cp rust-toolchain.toml "${SDK_STAGE}/targets/"
           cp user/init/linker.ld "${SDK_STAGE}/targets/user-linker.ld"
           cp ports/firefox/targets/*.json "${SDK_STAGE}/targets/"
+          cp forge/loom-branches.toml "${SDK_STAGE}/loom/"
 
-          # Full Rust OS API crate sources (abi, loom-gfx, syslib, loom-rt, loom-ui)
+          # Full Rust OS API crate sources
           cp -R dinoforge/runtime/abi "${SDK_STAGE}/rust-crates/dinoforge/runtime/"
           cp -R dinoforge/runtime/loom-gfx "${SDK_STAGE}/rust-crates/dinoforge/runtime/"
-          cp -R runtime/syslib "${SDK_STAGE}/rust-crates/runtime/"
-          cp -R runtime/loom-rt "${SDK_STAGE}/rust-crates/runtime/"
-          cp -R runtime/loom-ui "${SDK_STAGE}/rust-crates/runtime/"
+          for crate in syslib loom-rt loom-ui loom-compiler app-registry service-mgr; do
+            if [ -d "runtime/${crate}" ]; then
+              cp -R "runtime/${crate}" "${SDK_STAGE}/rust-crates/runtime/"
+            fi
+          done
           find "${SDK_STAGE}/rust-crates" -type d -name target -exec rm -rf {} +
 
           # Loom sources, examples, and developer documentation
@@ -181,36 +208,38 @@ jobs:
           cp user/bin/src/bin/cat.rs user/bin/src/bin/desktop.rs user/bin/src/bin/userd.rs "${SDK_STAGE}/examples/"
           cp docs/*.md README.md AGENTS.md CLAUDE.md "${SDK_STAGE}/docs/"
           printf '%s\n' \
-            "DinoForgeOS Developer SDK (${RELEASE_TAG})" \
-            "=========================================" \
+            "DinoForgeOS Developer SDK (${HOST_ID}, ${RELEASE_TAG})" \
+            "=======================================================" \
             "" \
-            "1. Loom GPU/NPU Compiler (bin/loomc):" \
+            "1. Loom GPU/NPU Compiler (bin/loomc — Mac AGX, Switch 1 Maxwell, AMD RDNA/CDNA, Adreno, NPUs):" \
             "   ./bin/loomc --list-targets" \
-            "   ./bin/loomc --target gm20b --input loom/dinoforge.loom --out ./loom-out --inspect" \
+            "   ./bin/loomc --target apple-m5-max-gpu --input loom/dinoforge.loom --out ./out-mac --inspect" \
+            "   ./bin/loomc --target gm20b --input loom/dinoforge.loom --out ./out-switch --inspect" \
+            "   ./bin/loomc --target gfx1151 --input loom/dinoforge.loom --out ./out-amd --inspect" \
             "" \
             "2. Clang C++23 App Compiler (bin/dinoforge-c++, requires host clang + lld):" \
             "   ./bin/dinoforge-c++ --arch aarch64 --profile qemu-aarch64 examples/hello_cpp.cpp -o hello-cpp.elf" \
             "" \
             "3. Rust #![no_std] OS API Crates (rust-crates/):" \
-            "   Includes dinoforge/runtime/{abi,loom-gfx} and runtime/{syslib,loom-rt,loom-ui}" \
-            "   plus targets/rust-toolchain.toml and targets/user-linker.ld." \
+            "   Includes dinoforge/runtime/{abi,loom-gfx} and runtime/{syslib,loom-rt,loom-ui,loom-compiler,app-registry,service-mgr}." \
             "" \
-            "4. Full Documentation:" \
-            "   See docs/APPS_AND_SERVICES.md, docs/DRIVERS.md, and docs/ARCHITECTURE.md." \
+            "4. Full Documentation & Branch Mapping:" \
+            "   See loom/loom-branches.toml, docs/APPS_AND_SERVICES.md, docs/APP_SPEC.md, and docs/DRIVERS.md." \
             > "${SDK_STAGE}/README-SDK.txt"
 
-          tar -czf "release-dist/sdk/dinoforge-sdk-linux-x86_64-${RELEASE_TAG}.tar.gz" -C release-dist/sdk-stage "dinoforge-sdk-${RELEASE_TAG}"
+          tar -czf "release-dist/sdk/dinoforge-sdk-${HOST_ID}-${RELEASE_TAG}.tar.gz" -C release-dist/sdk-stage "dinoforge-sdk-${HOST_ID}-${RELEASE_TAG}"
 
-          # Full combined source tarball (including dinoforge/ kernel submodule)
-          tar --exclude='.git' --exclude='target' --exclude='**/target' --exclude='release-dist' \
-            -czf "release-dist/sdk/dinoforge-full-source-${RELEASE_TAG}.tar.gz" .
+          if [ "${EMIT_FULL_SOURCE}" = "true" ]; then
+            tar --exclude='.git' --exclude='target' --exclude='**/target' --exclude='release-dist' \
+              -czf "release-dist/sdk/dinoforge-full-source-${RELEASE_TAG}.tar.gz" .
+          fi
 
           ls -lh release-dist/sdk
 
       - name: Upload SDK and full source artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: dist-sdk-and-sources
+          name: dist-sdk-${{ matrix.host_id }}
           path: release-dist/sdk/*
           if-no-files-found: error
 

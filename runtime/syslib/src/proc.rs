@@ -1,6 +1,7 @@
 use core::cell::Cell;
 use core::sync::atomic::AtomicU32;
 use runtime_abi::syscall::{CapId, CoreLeaseRequest, SyscallNr};
+pub use runtime_abi::syscall::{PROT_R, PROT_W, PROT_X, SpawnExDesc};
 
 use crate::raw::syscall6;
 
@@ -32,6 +33,104 @@ pub fn spawn(path: &str, args: &str) -> Result<i32, isize> {
         )
     };
     if r < 0 { Err(r) } else { Ok(r as i32) }
+}
+
+/// Spawns a child process with structured argv, envp, and redirected stdio handles (no `fork()`).
+pub fn spawn_ex(desc: &SpawnExDesc) -> Result<u64, i64> {
+    let r = unsafe {
+        syscall6(
+            SyscallNr::TaskSpawnEx,
+            desc as *const SpawnExDesc as u64,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
+    };
+    if r < 0 { Err(r as i64) } else { Ok(r as u64) }
+}
+
+/// Waits for and reaps an exited child process (`pid == 0` for any child), returning its exit code.
+pub fn wait(pid: u64) -> Result<i32, i64> {
+    let r = unsafe { syscall6(SyscallNr::TaskWait, pid, 0, 0, 0, 0, 0) };
+    if r < 0 { Err(r as i64) } else { Ok(r as i32) }
+}
+
+/// Creates a shared-address-space thread in the current process, returning its kernel `tid`.
+pub fn thread_create(
+    entry_pc: u64,
+    stack_top: u64,
+    tls_ptr: u64,
+    arg: u64,
+) -> Result<u64, i64> {
+    let r = unsafe {
+        syscall6(
+            SyscallNr::ThreadCreate,
+            entry_pc,
+            stack_top,
+            tls_ptr,
+            arg,
+            0,
+            0,
+        )
+    };
+    if r < 0 { Err(r as i64) } else { Ok(r as u64) }
+}
+
+/// Joins an exited thread by `tid` and returns its exit value.
+pub fn thread_join(tid: u64) -> Result<u64, i64> {
+    let r = unsafe { syscall6(SyscallNr::ThreadJoin, tid, 0, 0, 0, 0, 0) };
+    if r < 0 { Err(r as i64) } else { Ok(r as u64) }
+}
+
+/// Creates a kernel ring-buffer pipe returning `(read_cap, write_cap)`.
+pub fn pipe_create() -> Result<(CapId, CapId), i64> {
+    let mut pair = [0u32; 2];
+    let r = unsafe {
+        syscall6(
+            SyscallNr::PipeCreate,
+            pair.as_mut_ptr() as u64,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
+    };
+    if r < 0 {
+        Err(r as i64)
+    } else {
+        Ok((CapId(pair[0]), CapId(pair[1])))
+    }
+}
+
+/// Maps a DinoFS file capability zero-copy into virtual memory via `SyscallNr::VmoMapFile`.
+pub fn map_file_vmo(
+    file_handle: CapId,
+    file_offset: u64,
+    len: u64,
+    prot: u32,
+    hint_va: u64,
+) -> Result<u64, i64> {
+    let r = unsafe {
+        syscall6(
+            SyscallNr::VmoMapFile,
+            file_handle.0 as u64,
+            file_offset,
+            len,
+            prot as u64,
+            hint_va,
+            0,
+        )
+    };
+    if r < 0 { Err(r as i64) } else { Ok(r as u64) }
+}
+
+/// Registers (or clears when `handler_pc == 0`) the userspace fault/signal trampoline.
+pub fn register_fault_handler(handler_pc: u64) -> Result<(), i64> {
+    let r = unsafe { syscall6(SyscallNr::FaultHandlerRegister, handler_pc, 0, 0, 0, 0, 0) };
+    if r < 0 { Err(r as i64) } else { Ok(()) }
 }
 
 /// Reads the current process's CLI argument string passed by `proc::spawn`.

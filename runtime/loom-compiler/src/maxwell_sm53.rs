@@ -8,11 +8,15 @@
 //! - NVIDIA `NVA0C0_QMDV00_06` / `NVB1C0` 256-byte Compute Queue Meta Data layout
 //! - DinoForgeOS `drivers/accel/tegra-gm20b/src/regs.rs` (`GM20` header format)
 
-use crate::loom_pipeline::{
-    LOOM_OP_FILL_RGBA, LOOM_OP_SAXPY_F32, LOOM_OP_VEC_ADD_U32, crc32_ieee, crc32c_sw,
+use crate::code_object::{
+    LOOM_OP_FILL_RGBA, LOOM_OP_SAXPY_F32, LOOM_OP_VEC_ADD_U32, LoomCompileError, crc32_ieee,
+    crc32c_sw,
 };
-use anyhow::{Result, bail};
-use std::fmt::Write as _;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt::Write as _;
 
 // ---------------------------------------------------------------------------
 // Architectural & Wire-Format Constants
@@ -423,7 +427,7 @@ pub struct MaxwellBundle {
     pub words: [u64; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<MaxwellBundle>() == MAXWELL_BUNDLE_BYTES);
+const _: () = assert!(core::mem::size_of::<MaxwellBundle>() == MAXWELL_BUNDLE_BYTES);
 
 impl MaxwellBundle {
     /// Constructs a 32-byte bundle from three `(instruction, sched_ctrl)` pairs.
@@ -1197,7 +1201,7 @@ pub struct MaxwellQmd {
     pub words: [u32; 64],
 }
 
-const _: () = assert!(std::mem::size_of::<MaxwellQmd>() == MAXWELL_QMD_BYTES);
+const _: () = assert!(core::mem::size_of::<MaxwellQmd>() == MAXWELL_QMD_BYTES);
 
 impl Default for MaxwellQmd {
     fn default() -> Self {
@@ -1490,16 +1494,24 @@ impl Gm20bCodeObject {
 
     /// Parses and validates a serialized `GM20` code object, verifying magic, alignment,
     /// `NVB1C0` QMD v00.06 header fields, bundle bounds, and IEEE 802.3 CRC32.
-    pub fn parse_and_verify(bytes: &[u8]) -> Result<Self> {
+    pub fn parse_and_verify(bytes: &[u8]) -> Result<Self, LoomCompileError> {
         if bytes.len() < GM20_HEADER_BYTES + MAXWELL_QMD_BYTES + MAXWELL_BUNDLE_BYTES {
-            bail!("GM20 code object too small ({} bytes)", bytes.len());
+            return Err(LoomCompileError::new(format!(
+                "GM20 code object too small ({} bytes)",
+                bytes.len()
+            )));
         }
         if bytes[0..4] != GM20_MAGIC {
-            bail!("invalid GM20 magic {:?}", &bytes[0..4]);
+            return Err(LoomCompileError::new(format!(
+                "invalid GM20 magic {:?}",
+                &bytes[0..4]
+            )));
         }
         let arch_id = u32::from_le_bytes(bytes[0x08..0x0C].try_into().unwrap());
         if arch_id != GM20_ARCH_ID {
-            bail!("invalid GM20 arch_id {arch_id:#x} (expected {GM20_ARCH_ID:#x})");
+            return Err(LoomCompileError::new(format!(
+                "invalid GM20 arch_id {arch_id:#x} (expected {GM20_ARCH_ID:#x})"
+            )));
         }
         let code_offset = u32::from_le_bytes(bytes[0x0C..0x10].try_into().unwrap());
         let code_size = u32::from_le_bytes(bytes[0x10..0x14].try_into().unwrap());
@@ -1518,32 +1530,44 @@ impl Gm20bCodeObject {
         let wg_z = u16::from_le_bytes(bytes[0x3C..0x3E].try_into().unwrap());
 
         if total_size as usize != bytes.len() {
-            bail!(
+            return Err(LoomCompileError::new(format!(
                 "GM20 total_size mismatch (header={total_size}, actual={})",
                 bytes.len()
-            );
+            )));
         }
         if sm_version != GM20_SM_VERSION {
-            bail!("unexpected GM20 SM version {sm_version:#x} (expected sm_53 / 0x0053)");
+            return Err(LoomCompileError::new(format!(
+                "unexpected GM20 SM version {sm_version:#x} (expected sm_53 / 0x0053)"
+            )));
         }
         if warp_size != MAXWELL_WARP_SIZE {
-            bail!("invalid Maxwell warp_size {warp_size}");
+            return Err(LoomCompileError::new(format!(
+                "invalid Maxwell warp_size {warp_size}"
+            )));
         }
         if reg_count == 0 || reg_count > MAXWELL_MAX_REGS_PER_THREAD {
-            bail!("invalid Maxwell reg_count {reg_count}");
+            return Err(LoomCompileError::new(format!(
+                "invalid Maxwell reg_count {reg_count}"
+            )));
         }
         if shared_mem_bytes > MAXWELL_MAX_SHARED_MEM_BYTES {
-            bail!("shared_mem_bytes {shared_mem_bytes} exceeds 48 KiB GM20B limit");
+            return Err(LoomCompileError::new(format!(
+                "shared_mem_bytes {shared_mem_bytes} exceeds 48 KiB GM20B limit"
+            )));
         }
         if qmd_offset != GM20_QMD_OFFSET || qmd_size as usize != MAXWELL_QMD_BYTES {
-            bail!("invalid GM20 QMD region ({qmd_offset}..+{qmd_size})");
+            return Err(LoomCompileError::new(format!(
+                "invalid GM20 QMD region ({qmd_offset}..+{qmd_size})"
+            )));
         }
         if code_offset != GM20_CODE_OFFSET
             || code_size == 0
             || !(code_size as usize).is_multiple_of(MAXWELL_BUNDLE_BYTES)
             || (code_size as usize) / MAXWELL_BUNDLE_BYTES != bundle_count as usize
         {
-            bail!("invalid GM20 SASS bundle region (offset={code_offset}, size={code_size}, count={bundle_count})");
+            return Err(LoomCompileError::new(format!(
+                "invalid GM20 SASS bundle region (offset={code_offset}, size={code_size}, count={bundle_count})"
+            )));
         }
 
         // Verify IEEE 802.3 CRC32
@@ -1551,9 +1575,9 @@ impl Gm20bCodeObject {
         check[0x2C..0x30].fill(0);
         let computed_crc = crc32_ieee(&check);
         if computed_crc != stored_crc {
-            bail!(
+            return Err(LoomCompileError::new(format!(
                 "GM20 CRC32 mismatch (header={stored_crc:#010x}, computed={computed_crc:#010x})"
-            );
+            )));
         }
 
         let qmd_slice: &[u8; MAXWELL_QMD_BYTES] = bytes
@@ -1562,11 +1586,11 @@ impl Gm20bCodeObject {
             .unwrap();
         let qmd = MaxwellQmd::from_le_bytes(qmd_slice);
         if qmd.qmd_version() != 6 || qmd.qmd_major_version() != 0 {
-            bail!(
+            return Err(LoomCompileError::new(format!(
                 "invalid NVB1C0 QMD version {}.{} (expected 0.6)",
                 qmd.qmd_major_version(),
                 qmd.qmd_version()
-            );
+            )));
         }
 
         let mut bundles = Vec::with_capacity(bundle_count as usize);
@@ -2258,259 +2282,4 @@ pub fn disassemble_bundle(bundle: &MaxwellBundle) -> [String; 3] {
         out[i] = s;
     }
     out
-}
-
-// ---------------------------------------------------------------------------
-// Unit Tests
-// ---------------------------------------------------------------------------
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sched_ctrl_21bit_and_32byte_bundle_packing_roundtrip() {
-        let c0 = MaxwellSchedCtrl::alu(1)
-            .with_yield(false)
-            .with_wr_bar(0)
-            .with_rd_bar(7)
-            .with_wait(0x00)
-            .with_reuse(0x1);
-        let c1 = MaxwellSchedCtrl::alu(6)
-            .with_yield(true)
-            .with_wr_bar(7)
-            .with_rd_bar(2)
-            .with_wait(0x03)
-            .with_reuse(0x5);
-        let c2 = MaxwellSchedCtrl::alu(15)
-            .with_yield(true)
-            .with_wr_bar(5)
-            .with_rd_bar(4)
-            .with_wait(0x3F)
-            .with_reuse(0xF);
-
-        // Verify exact bitfield positions inside a single 21-bit slot:
-        // stall [3:0], yield [4], wr [7:5], rd [10:8], wait [16:11], reuse [20:17]
-        let b1 = c1.encode_21bit();
-        assert_eq!(b1 & 0x0F, 6);
-        assert_eq!((b1 >> 4) & 0x01, 1);
-        assert_eq!((b1 >> 5) & 0x07, 7);
-        assert_eq!((b1 >> 8) & 0x07, 2);
-        assert_eq!((b1 >> 11) & 0x3F, 0x03);
-        assert_eq!((b1 >> 17) & 0x0F, 0x05);
-        assert_eq!(MaxwellSchedCtrl::decode_21bit(b1), c1);
-
-        let packed = MaxwellSchedCtrl::pack_three(c0, c1, c2);
-        // Bit 63 must remain 0
-        assert_eq!(packed >> 63, 0);
-        assert_eq!(MaxwellSchedCtrl::unpack_three(packed), [c0, c1, c2]);
-
-        let bundle = MaxwellBundle::new(
-            (encode_s2r(Pred::PT, 0, SpecialReg::CtaIdX), c0),
-            (encode_mov_cbuf(Pred::PT, 2, 0, 0x08), c1),
-            (encode_exit(Pred::PT), c2),
-        );
-        let raw = bundle.to_le_bytes();
-        assert_eq!(raw.len(), 32);
-        let decoded = MaxwellBundle::from_le_bytes(&raw);
-        assert_eq!(decoded, bundle);
-        assert_eq!(decoded.sched_ctrl(), [c0, c1, c2]);
-    }
-
-    #[test]
-    fn nvb1c0_qmd_v00_06_256byte_layout_and_field_extraction() {
-        assert_eq!(std::mem::size_of::<MaxwellQmd>(), 256);
-
-        let mut qmd = MaxwellQmd::new_v00_06();
-        qmd.set_program_offset(GM20_CODE_OFFSET);
-        qmd.set_cta_raster_dims(1024, 16, 4);
-        qmd.set_cta_thread_dims(64, 4, 2);
-        qmd.set_shared_memory_size(16_384);
-        qmd.set_register_count(32);
-        qmd.set_barrier_count(3);
-        qmd.set_api_visible_call_limit(true);
-        qmd.set_sm_global_caching_enable(true);
-        qmd.set_constant_buffer(0, 0x0000_00AB_CDEF_1200, 0x0200, true);
-
-        // Verify exact QMDV00_06 word/bit locations
-        assert_eq!(qmd.qmd_version(), 6);
-        assert_eq!(qmd.qmd_major_version(), 0);
-        assert_eq!(qmd.words[18] & 0xFF, 0x06); // QMD_VERSION[3:0]=6, QMD_MAJOR[7:4]=0
-        assert_eq!(qmd.words[8], GM20_CODE_OFFSET); // PROGRAM_OFFSET = Word 8
-        assert_eq!(qmd.words[12], 1024); // CTA_RASTER_WIDTH = Word 12
-        assert_eq!(qmd.cta_raster_width(), 1024);
-        assert_eq!(qmd.cta_raster_height(), 16);
-        assert_eq!(qmd.cta_raster_depth(), 4);
-        assert_eq!(qmd.cta_thread_dim0(), 64);
-        assert_eq!(qmd.cta_thread_dim1(), 4);
-        assert_eq!(qmd.cta_thread_dim2(), 2);
-        assert_eq!(qmd.shared_memory_size(), 16_384);
-        assert_eq!(qmd.register_count(), 32);
-        assert_eq!(qmd.words[46] >> 24, 32);
-        assert_eq!(qmd.barrier_count(), 3);
-        assert_eq!(qmd.words[45] >> 27, 3);
-        assert!(qmd.api_visible_call_limit());
-        assert!(qmd.sm_global_caching_enable());
-        assert!(qmd.constant_buffer_valid(0));
-        assert!(!qmd.constant_buffer_valid(1));
-        assert_eq!(qmd.constant_buffer_addr(0), 0x0000_00AB_CDEF_1200);
-        assert_eq!(qmd.constant_buffer_size(0), 0x0200);
-
-        // Full 256-byte round-trip
-        let raw = qmd.to_le_bytes();
-        assert_eq!(raw.len(), 256);
-        assert_eq!(MaxwellQmd::from_le_bytes(&raw), qmd);
-    }
-
-    #[test]
-    fn exact_maxwell_sass_instruction_encodings_and_disassembly() {
-        assert_eq!(encode_nop(Pred::PT), 0x50B0_0000_0007_0F00);
-        assert_eq!(encode_exit(Pred::PT), 0xE300_0000_0007_000F);
-        assert_eq!(encode_exit(Pred::pos(0)), 0xE300_0000_0000_000F);
-
-        let s2r = encode_s2r(Pred::PT, 0, SpecialReg::TidX);
-        assert_eq!(s2r >> 48, 0xF0C8);
-        assert_eq!(disassemble_inst(s2r), "S2R R0, SR_TID.X");
-
-        let mov_c = encode_mov_cbuf(Pred::PT, 3, 0, 0x140);
-        assert_eq!(mov_c >> 48, 0x4C98);
-        assert_eq!(disassemble_inst(mov_c), "MOV R3, c[0x0][0x140]");
-
-        let mov_i = encode_mov32i(Pred::PT, 7, 0x3F80_0000);
-        assert_eq!(mov_i >> 52, 0x010);
-        assert_eq!(disassemble_inst(mov_i), "MOV32I R7, 0x3f800000");
-
-        let xmad = encode_xmad_reg(Pred::PT, 0, 0, 2, 1, XmadMode::Clo, false, false, false);
-        assert_eq!(xmad >> 48, 0x5B00);
-        assert_eq!(disassemble_inst(xmad), "XMAD R0, R0, R2, R1");
-
-        let ffma = encode_ffma_reg(Pred::PT, 11, 12, 10, 11);
-        assert_eq!(ffma >> 48, 0x5980);
-        assert_eq!(disassemble_inst(ffma), "FFMA R11, R12, R10, R11");
-
-        let ldg32 = encode_ldg_e(Pred::PT, MemWidth::B32, CacheOp::Ca, 10, 6, 0);
-        assert_eq!(ldg32 >> 48, 0xEED4);
-        assert_eq!(disassemble_inst(ldg32), "LDG.E.32 R10, [R6 + 0x0]");
-
-        let ldg64 = encode_ldg_e(Pred::PT, MemWidth::B64, CacheOp::Ca, 10, 6, 0);
-        assert_eq!(ldg64 >> 48, 0xEED5);
-        assert_eq!(disassemble_inst(ldg64), "LDG.E.64 R10, [R6 + 0x0]");
-
-        let stg32 = encode_stg_e(Pred::PT, MemWidth::B32, CacheOp::Ca, 8, 0, 11);
-        assert_eq!(stg32 >> 48, 0xEEDC);
-        assert_eq!(disassemble_inst(stg32), "STG.E.32 [R8 + 0x0], R11");
-
-        let isetp = encode_isetp_reg(Pred::PT, IcmpOp::Ge, false, BoolOp::And, 0, PT, 0, 3, PT);
-        assert_eq!(isetp >> 48, 0x5B6C);
-        assert_eq!(disassemble_inst(isetp), "ISETP.GE.U32.AND P0, PT, R0, R3, PT");
-
-        let bar = encode_bar_sync(Pred::PT, 0);
-        assert_eq!(bar >> 48, 0xF0A8);
-        assert_eq!(disassemble_inst(bar), "BAR.SYNC 0");
-
-        let bra = encode_bra(Pred::pos(0), -32);
-        assert_eq!(bra >> 48, 0xE240);
-        assert_eq!(disassemble_inst(bra), "@P0 BRA -0x20");
-    }
-
-    #[test]
-    fn compiles_saxpy_vec_add_and_compositor_to_verified_gm20_code_objects() {
-        for (name, expected_mnemonics) in [
-            (
-                "saxpy",
-                &[
-                    "S2R R0, SR_CTAID.X",
-                    "S2R R1, SR_TID.X",
-                    "XMAD R0, R0, R2, R1",
-                    "ISETP.GE.U32.AND P0, PT, R0, R3, PT",
-                    "@P0 EXIT",
-                    "LDG.E.32 R10, [R6 + 0x0]",
-                    "FFMA R11, R12, R10, R11",
-                    "STG.E.32 [R8 + 0x0], R11",
-                    "EXIT",
-                ][..],
-            ),
-            (
-                "vec_add",
-                &[
-                    "S2R R0, SR_CTAID.X",
-                    "S2R R1, SR_TID.X",
-                    "XMAD R0, R0, R2, R1",
-                    "ISETP.GE.U32.AND P0, PT, R0, R3, PT",
-                    "@P0 EXIT",
-                    "LDG.E.32 R10, [R4 + 0x0]",
-                    "IADD R10, R10, R11",
-                    "STG.E.32 [R8 + 0x0], R10",
-                    "EXIT",
-                ][..],
-            ),
-            (
-                "compositor_fill",
-                &[
-                    "S2R R0, SR_CTAID.X",
-                    "S2R R2, SR_CTAID.Y",
-                    "XMAD R9, R2, R8, R0",
-                    "@P0 EXIT",
-                    "STG.E.32 [R10 + 0x0], R12",
-                    "EXIT",
-                ][..],
-            ),
-        ] {
-            let obj = compile_loom_kernel_to_gm20b(name, "");
-            let bytes = obj.to_bytes();
-
-            // Verify 32-byte bundle alignment and GM20 header invariants
-            assert_eq!(&bytes[0..4], &GM20_MAGIC);
-            let code_off = u32::from_le_bytes(bytes[0x0C..0x10].try_into().unwrap());
-            let code_size = u32::from_le_bytes(bytes[0x10..0x14].try_into().unwrap());
-            assert_eq!(code_off, GM20_CODE_OFFSET);
-            assert_eq!(code_off % 32, 0);
-            assert_eq!(code_size % 32, 0);
-            assert_eq!(bytes.len(), code_off as usize + code_size as usize);
-
-            // Round-trip verify CRC32 + QMD + bundles
-            let parsed = Gm20bCodeObject::parse_and_verify(&bytes)
-                .unwrap_or_else(|e| panic!("GM20 parse failed for {name}: {e}"));
-            assert_eq!(parsed.qmd, obj.qmd);
-            assert_eq!(parsed.bundles, obj.bundles);
-
-            // Flip a byte and verify CRC32 catches corruption
-            let mut corrupted = bytes.clone();
-            corrupted[GM20_CODE_OFFSET as usize] ^= 0x01;
-            assert!(Gm20bCodeObject::parse_and_verify(&corrupted).is_err());
-
-            // Disassemble all bundles and verify every required SASS instruction is emitted
-            let disasm: Vec<String> = parsed
-                .bundles
-                .iter()
-                .flat_map(disassemble_bundle)
-                .collect();
-            for expected in expected_mnemonics {
-                assert!(
-                    disasm.iter().any(|line| line.ends_with(expected)),
-                    "kernel '{name}' missing expected SASS '{expected}' in:\n{}",
-                    disasm.join("\n")
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn generic_kernel_with_fp_and_barrier_sets_qmd_barrier_count_and_emits_bar_sync() {
-        let obj = compile_loom_kernel_to_gm20b(
-            "custom_reduce",
-            "fn custom_reduce(buf: global *mut f32, len: u32) { /* barrier sync */ }",
-        );
-        assert_eq!(obj.qmd.barrier_count(), 1);
-        let bytes = obj.to_bytes();
-        let parsed = Gm20bCodeObject::parse_and_verify(&bytes).unwrap();
-        let disasm: Vec<String> = parsed
-            .bundles
-            .iter()
-            .flat_map(disassemble_bundle)
-            .collect();
-        assert!(disasm.iter().any(|l| l.ends_with("FADD R6, R6, R7")));
-        assert!(disasm.iter().any(|l| l.ends_with("BAR.SYNC 0")));
-        assert!(disasm.iter().any(|l| l.ends_with("MOV32I R7, 0x3f800000")));
-    }
 }

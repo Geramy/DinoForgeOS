@@ -1,0 +1,44 @@
+# DinoForgeOS Loom GPU/NPU Upstream & Vendor Branch Registry
+#
+# Per AGENTS.md §7 (Loom Graphics & GPU Architecture Extension Rule):
+# - AMD RDNA / CDNA / XDNA 2 uses upstream `ROCm/hrx-system` (`main`) directly — NO fork/branch.
+# - Non-AMD GPU vendor families (Apple AGX, Qualcomm Adreno, NVIDIA Maxwell) extend Loom
+#   via per-vendor architecture branches and Cargo feature gates (`backend-*`).
+# - Newer generations within an existing GPU family (e.g., Adreno 810 -> 830 -> 850,
+#   AMD RDNA 3 -> 3.5 -> 4, Apple M4 -> M5 AGX) extend that family in place with incremental
+#   deltas — NEVER create a separate fork per SKU.
+
+[backends.amd]
+repo = "ROCm/hrx-system"
+branch = "main"
+cargo_feature = "backend-amd"
+isas = ["gfx908", "gfx90a", "gfx942", "gfx950", "gfx1010", "gfx1030", "gfx1100", "gfx1151", "gfx1201"]
+profiles = ["amd-strix-halo-395", "qemu-x86_64", "qemu-aarch64"]
+
+[backends.apple_agx]
+repo = "Geramy/hrx-system"
+branch = "apple_agx"
+cargo_feature = "backend-apple-agx"
+isas = ["apple-m5-max-gpu"]
+profiles = ["apple-m5-max"]
+
+[backends.nvidia_maxwell]
+repo = "Geramy/hrx-system"
+branch = "maxwell_gm20b"
+cargo_feature = "backend-maxwell"
+isas = ["gm20b", "sm_53"]
+profiles = ["nintendo-switch-1"]
+
+[backends.qualcomm_adreno]
+repo = "Geramy/hrx-system"
+branch = "adreno_810"
+cargo_feature = "backend-adreno"
+isas = ["adreno_810", "adreno_830"]
+profiles = ["moto-edge70-fusion", "samsung-s25-ultra-sm-s938w"]
+
+[backends.npu]
+repo = "ROCm/hrx-system"
+branch = "main"
+cargo_feature = "backend-npu"
+isas = ["amd-xdna2", "apple-ane", "qcom-hexagon-v73", "qcom-hexagon-v79"]
+profiles = ["amd-strix-halo-395", "apple-m5-max", "samsung-s25-ultra-sm-s938w", "moto-edge70-fusion"]

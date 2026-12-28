@@ -1,6 +1,7 @@
 use runtime_abi::syscall::{
     CapId, FS_OPEN_CREATE, FS_OPEN_READ, FS_OPEN_TRUNC, FS_OPEN_WRITE, FileStat, SyscallNr,
 };
+pub use runtime_abi::syscall::{SEEK_CUR, SEEK_END, SEEK_SET};
 
 use crate::raw::syscall6;
 
@@ -55,6 +56,10 @@ impl File {
         if r < 0 { Err(r) } else { Ok(r as usize) }
     }
 
+    pub const fn cap(&self) -> CapId {
+        self.cap
+    }
+
     pub fn write(&self, data: &[u8]) -> Result<usize, isize> {
         let r = unsafe {
             syscall6(
@@ -68,6 +73,38 @@ impl File {
             )
         };
         if r < 0 { Err(r) } else { Ok(r as usize) }
+    }
+
+    /// Repositions the kernel file offset (`SEEK_SET`, `SEEK_CUR`, or `SEEK_END`).
+    pub fn seek(&self, offset: i64, whence: u32) -> Result<u64, i64> {
+        let r = unsafe {
+            syscall6(
+                SyscallNr::FsSeek,
+                self.cap.0 as u64,
+                offset as u64,
+                whence as u64,
+                0,
+                0,
+                0,
+            )
+        };
+        if r < 0 { Err(r as i64) } else { Ok(r as u64) }
+    }
+
+    /// Resizes this open file to `new_len` bytes via `SyscallNr::FsTruncate`.
+    pub fn truncate(&self, new_len: u64) -> Result<(), i64> {
+        let r = unsafe {
+            syscall6(
+                SyscallNr::FsTruncate,
+                self.cap.0 as u64,
+                new_len,
+                0,
+                0,
+                0,
+                0,
+            )
+        };
+        if r < 0 { Err(r as i64) } else { Ok(()) }
     }
 }
 
@@ -189,4 +226,36 @@ pub fn snapshot(name: &str) -> Result<u64, isize> {
         )
     };
     if r < 0 { Err(r) } else { Ok(r as u64) }
+}
+
+/// Copies the current working directory into `buf`, returning the byte length written.
+pub fn getcwd(buf: &mut [u8]) -> Result<usize, i64> {
+    let r = unsafe {
+        syscall6(
+            SyscallNr::FsGetCwd,
+            buf.as_mut_ptr() as u64,
+            buf.len() as u64,
+            0,
+            0,
+            0,
+            0,
+        )
+    };
+    if r < 0 { Err(r as i64) } else { Ok(r as usize) }
+}
+
+/// Changes the process current working directory via `SyscallNr::FsChdir`.
+pub fn chdir(path: &str) -> Result<(), i64> {
+    let r = unsafe {
+        syscall6(
+            SyscallNr::FsChdir,
+            path.as_ptr() as u64,
+            path.len() as u64,
+            0,
+            0,
+            0,
+            0,
+        )
+    };
+    if r < 0 { Err(r as i64) } else { Ok(()) }
 }

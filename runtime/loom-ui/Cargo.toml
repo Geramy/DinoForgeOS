@@ -5,4 +5,5 @@ edition = "2024"
 
 [dependencies]
 runtime-abi = { path = "../../dinoforge/runtime/abi" }
+runtime-app-registry = { path = "../app-registry" }
 runtime-loom-gfx = { path = "../../dinoforge/runtime/loom-gfx" }

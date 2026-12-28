@@ -5,8 +5,9 @@ pub mod boot_images;
 pub mod esp_stage;
 pub mod kernel_build;
 pub mod loom_pipeline;
-pub mod maxwell_sm53;
 pub mod userspace_build;
+
+pub use runtime_loom_compiler::maxwell_sm53;
 
 pub use boot_images::{
     pack_arm64_linux_image, should_pack_android_boot_img, should_pack_hekate_arm64_image,

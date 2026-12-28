@@ -349,6 +349,107 @@ fn populate_modern_telemetry(shell: &mut DinoShell) {
     }
 }
 
+/// Scans DinoFS for installed applications (`apps/<id>/manifest.toml` and standalone
+/// `apps/<id>/app` binaries), inspects ELF64 metadata/capabilities + `manifest.toml`
+/// via `runtime-app-registry`, and registers them dynamically into `DinoShell`.
+fn discover_installed_apps(shell: &mut DinoShell) -> usize {
+    shell.clear_installed_apps();
+    let mut ls_raw = [0u8; 2048];
+    let ls_len = fs::list(&mut ls_raw).unwrap_or(0);
+    let ls_str = core::str::from_utf8(&ls_raw[..ls_len]).unwrap_or("");
+
+    let mut seen_dirs = [[0u8; 32]; 8];
+    let mut seen_lens = [0usize; 8];
+    let mut seen_count = 0usize;
+
+    let mut man_buf = [0u8; 1024];
+    let mut elf_buf = [0u8; 4096];
+
+    // Pass 1: `/apps/<id>/manifest.toml` (with optional sibling ELF binary inspection)
+    for raw_line in ls_str.lines() {
+        let clean = raw_line.trim().trim_start_matches('/');
+        let Some(rest) = clean.strip_prefix("apps/") else {
+            continue;
+        };
+        let Some((dir, file)) = rest.split_once('/') else {
+            continue;
+        };
+        if dir.is_empty() || file != "manifest.toml" {
+            continue;
+        }
+        if seen_count < seen_dirs.len() {
+            let n = dir.len().min(32);
+            seen_dirs[seen_count][..n].copy_from_slice(&dir.as_bytes()[..n]);
+            seen_lens[seen_count] = n;
+            seen_count += 1;
+        }
+        let Ok(mf) = File::open(clean) else {
+            continue;
+        };
+        let Ok(mn) = mf.read(&mut man_buf, 0) else {
+            continue;
+        };
+        let Ok(manifest_str) = core::str::from_utf8(&man_buf[..mn]) else {
+            continue;
+        };
+        let parsed = runtime_loom_ui::app_registry::parse_manifest_toml(manifest_str);
+
+        let mut exec_buf = FixedBuf::<64>::new();
+        if !parsed.exec_str().is_empty() {
+            let _ = write!(exec_buf, "{}", parsed.exec_str());
+        } else {
+            let _ = write!(exec_buf, "/apps/{}/app", dir);
+        }
+        let open_exec = exec_buf.as_str().trim_start_matches('/');
+        let elf_slice = if let Ok(ef) = File::open(open_exec)
+            && let Ok(en) = ef.read(&mut elf_buf, 0)
+            && en > 0
+        {
+            Some(&elf_buf[..en])
+        } else {
+            None
+        };
+        let _ = shell.register_app_from_elf_and_manifest(
+            exec_buf.as_str(),
+            elf_slice,
+            Some(manifest_str),
+        );
+    }
+
+    // Pass 2: Standalone zero-manifest `/apps/<id>/app` binaries (pure static ELF audit)
+    for raw_line in ls_str.lines() {
+        let clean = raw_line.trim().trim_start_matches('/');
+        let Some(rest) = clean.strip_prefix("apps/") else {
+            continue;
+        };
+        let Some((dir, file)) = rest.split_once('/') else {
+            continue;
+        };
+        if dir.is_empty() || file != "app" {
+            continue;
+        }
+        let already_seen = (0..seen_count).any(|i| {
+            core::str::from_utf8(&seen_dirs[i][..seen_lens[i]]).unwrap_or("") == dir
+        });
+        if already_seen {
+            continue;
+        }
+        let elf_slice = if let Ok(ef) = File::open(clean)
+            && let Ok(en) = ef.read(&mut elf_buf, 0)
+            && en > 0
+        {
+            Some(&elf_buf[..en])
+        } else {
+            None
+        };
+        let mut exec_buf = FixedBuf::<64>::new();
+        let _ = write!(exec_buf, "/{}", clean);
+        let _ = shell.register_app_from_elf_and_manifest(exec_buf.as_str(), elf_slice, None);
+    }
+
+    shell.installed_app_count
+}
+
 /// Resolves the machine's compiled form factor (`desktop` / `tablet` / `phone` / `auto`)
 /// directly from boot-staged `config/devices.toml` (generated 1:1 from `forge/profiles/*.toml`).
 fn read_machine_form_factor(w: u32, h: u32) -> ShellMode {
@@ -440,6 +541,7 @@ fn run_modern_shell(w: u32, h: u32, mode_override: Option<ShellMode>) -> ! {
     let mode = mode_override.unwrap_or_else(|| read_machine_form_factor(w, h));
     let mut shell = DinoShell::new_with_mode(w, h, mode);
     populate_modern_telemetry(&mut shell);
+    let discovered_apps = discover_installed_apps(&mut shell);
     // 1. Automatically show Full-Screen First-Startup Setup Guide (Country, Language, Wi-Fi, PIN)
     //    across Desktop, Laptop, Tablet, and Phone when `config/setup.done` has not yet been written!
     // 2. Otherwise, if a Lock Screen PIN is enrolled (`config/lock.pin`), boot locked to Lock Screen!
@@ -453,8 +555,8 @@ fn run_modern_shell(w: u32, h: u32, mode_override: Option<ShellMode>) -> ! {
 
     let _ = writeln!(
         out,
-        "[/services/sessiond] LIVE DinoShell Retained-Layer Compositor ({}x{}, form_factor={:?})",
-        w, h, shell.mode
+        "[/services/sessiond] LIVE DinoShell Retained-Layer Compositor ({}x{}, form_factor={:?}, apps={})",
+        w, h, shell.mode, discovered_apps
     );
     let _ = writeln!(
         out,
@@ -486,6 +588,13 @@ fn run_modern_shell(w: u32, h: u32, mode_override: Option<ShellMode>) -> ! {
                     let n = cmd.len().min(cmd_to_run.len());
                     cmd_to_run[..n].copy_from_slice(&cmd.as_bytes()[..n]);
                     cmd_len = n;
+                    dirty_scene = true;
+                }
+                ShellAction::LaunchApp(exec_path) => {
+                    let n = exec_path.len().min(cmd_to_run.len());
+                    cmd_to_run[..n].copy_from_slice(&exec_path.as_bytes()[..n]);
+                    cmd_len = n;
+                    let _ = writeln!(out, "[shell] Launching installed app -> {}", exec_path);
                     dirty_scene = true;
                 }
                 ShellAction::LockVault => {
@@ -791,6 +900,7 @@ pub extern "C" fn _start() -> ! {
     let mode = read_machine_form_factor(w, h);
     let mut modern = DinoShell::new_with_mode(w, h, mode);
     populate_modern_telemetry(&mut modern);
+    let _ = discover_installed_apps(&mut modern);
     modern.dirty_layers = DIRTY_ALL;
     modern.full_damage = true;
     let drawn = sync_retained_layers(&mut modern, false);

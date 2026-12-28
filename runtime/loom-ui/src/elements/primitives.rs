@@ -3,7 +3,7 @@
 
 use crate::layout::Rect;
 use crate::shell::{ModernFrame, ShellApp};
-use runtime_abi::syscall::{GFX_OP_CIRCLE, GFX_OP_ICON, GFX_OP_ROUNDED_RECT, LoomGfxCmd};
+use runtime_abi::syscall::{GFX_OP_CIRCLE, GFX_OP_ICON, GFX_OP_ROUNDED_RECT, ICON_DINO, LoomGfxCmd};
 
 /// Draws a rounded button with optional 2-stop vertical gradient and centered styled label.
 #[allow(clippy::too_many_arguments)]
@@ -147,6 +147,42 @@ pub fn draw_app_squircle<'a>(f: &mut ModernFrame<'a>, r: Rect, app: ShellApp) {
         radius: app.icon_id(),
         color0: ic0,
         color1: ic1,
+    });
+}
+
+/// Draws a gradient rounded squircle icon for a dynamically discovered app.
+pub fn draw_installed_app_squircle<'a>(
+    f: &mut ModernFrame<'a>,
+    r: Rect,
+    icon_id: u32,
+    accent_rgba: u32,
+) {
+    let top = if accent_rgba == 0 { 0x38BDF8FF } else { accent_rgba };
+    let r_ch = ((top >> 24) & 0xFF) * 58 / 100;
+    let g_ch = ((top >> 16) & 0xFF) * 58 / 100;
+    let b_ch = ((top >> 8) & 0xFF) * 68 / 100;
+    let bottom = (r_ch << 24) | (g_ch << 16) | (b_ch << 8) | 0xFF;
+    let rad = (r.w * 26 / 100).clamp(10, 18);
+    f.push_cmd(LoomGfxCmd {
+        op: GFX_OP_ROUNDED_RECT,
+        x: r.x,
+        y: r.y,
+        w: r.w,
+        h: r.h,
+        radius: rad,
+        color0: top,
+        color1: bottom,
+    });
+    let pad = (r.w * 20 / 100).max(6);
+    f.push_cmd(LoomGfxCmd {
+        op: GFX_OP_ICON,
+        x: r.x + pad,
+        y: r.y + pad,
+        w: r.w.saturating_sub(pad * 2),
+        h: r.h.saturating_sub(pad * 2),
+        radius: if icon_id == 0 { ICON_DINO } else { icon_id },
+        color0: 0xFFFFFFFF,
+        color1: 0xE0F2FEFF,
     });
 }
 

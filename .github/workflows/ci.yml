@@ -40,18 +40,29 @@ jobs:
           RUSTFLAGS: "-D warnings"
         run: cargo test
 
-      - name: Run Loom-UI & Loom-RT tests (-D warnings)
+      - name: Run Loom-UI, Loom-RT, Loom-Compiler, App-Registry, Service-Mgr & Syslib tests (-D warnings)
         env:
           RUSTFLAGS: "-D warnings"
         run: |
           cargo test --manifest-path runtime/loom-ui/Cargo.toml
           cargo test --manifest-path runtime/loom-rt/Cargo.toml
+          cargo test --manifest-path runtime/loom-compiler/Cargo.toml
+          cargo test --manifest-path runtime/app-registry/Cargo.toml
+          cargo test --manifest-path runtime/service-mgr/Cargo.toml
+          cargo test --manifest-path runtime/syslib/Cargo.toml
 
-      - name: Compile and run Firefox Gecko port C++20/C tests
+      - name: Compile and run C/C++20 tests (libdino sysroot, Firefox port, LLVM/Clang toolchain)
         run: |
           clang -std=c11 -Wall -Wextra -Werror -I runtime/sdk/libdino/include -c runtime/sdk/libdino/src/firefox_posix.c -o /tmp/firefox_posix.o
           clang++ -std=c++20 -Wall -Wextra -Werror -I runtime/sdk/libdino/include -I ports/firefox/widget/dinoforge ports/firefox/widget/dinoforge/nsDinoforgeWidget.cpp ports/firefox/tests/test_firefox_port.cpp /tmp/firefox_posix.o -o /tmp/test_firefox_port
           /tmp/test_firefox_port
+
+          clang -std=c11 -Wall -Wextra -Werror -DDINOFORGE_HOST_TEST -I runtime/sdk/libdino/include -I runtime/sdk/cpp/include -c runtime/sdk/libdino/src/posix_shim.c -o /tmp/posix_shim.o
+          clang++ -std=c++20 -Wall -Wextra -Werror -DDINOFORGE_HOST_TEST -I runtime/sdk/libdino/include -I runtime/sdk/cpp/include runtime/sdk/libdino/tests/test_sysroot_posix.cpp /tmp/posix_shim.o -o /tmp/test_sysroot_posix
+          /tmp/test_sysroot_posix
+
+          clang++ -std=c++20 -Wall -Wextra -Werror ports/llvm-clang/tests/test_dinoforge_driver.cpp -o /tmp/test_dinoforge_driver
+          /tmp/test_dinoforge_driver
 
   build-profiles:
     name: Build Profile (${{ matrix.profile }})

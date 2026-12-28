@@ -103,7 +103,8 @@ impl DinoShell {
                 if self.mode == ShellMode::Desktop
                     && contains(self.dock_rect(), self.cursor_x, self.cursor_y)
                 {
-                    for i in 0..10 {
+                    let total_items = self.dock_osk_idx() + 1;
+                    for i in 0..total_items {
                         if contains(self.dock_item_rect(i), self.cursor_x, self.cursor_y) {
                             cur_hover = Some(i);
                             break;
@@ -342,7 +343,7 @@ impl DinoShell {
             return self.handle_tablet_press(x, y);
         }
 
-        // 4. Floating Bottom Dock (9 apps + Swype Keyboard toggle)
+        // 4. Floating Bottom Dock (9 built-in apps + pinned installed apps + Swype Keyboard toggle)
         if contains(self.dock_rect(), x, y) {
             for (i, &app) in ShellApp::DOCK_APPS.iter().enumerate() {
                 if contains(self.dock_item_rect(i), x, y) {
@@ -350,7 +351,15 @@ impl DinoShell {
                     return ShellAction::Redraw;
                 }
             }
-            if contains(self.dock_item_rect(9), x, y) {
+            let builtin_n = ShellApp::DOCK_APPS.len();
+            let (pinned_slots, pinned_n) = self.dock_pinned_slots();
+            for p in 0..pinned_n {
+                if contains(self.dock_item_rect(builtin_n + p), x, y) {
+                    let slot_idx = pinned_slots[p];
+                    return ShellAction::LaunchApp(self.installed_apps[slot_idx].exec_path_str());
+                }
+            }
+            if contains(self.dock_item_rect(self.dock_osk_idx()), x, y) {
                 let next = !self.osk_visible;
                 self.set_osk_visible(next, next);
                 return ShellAction::Redraw;
@@ -545,6 +554,24 @@ impl DinoShell {
             if contains(icon_r, x, y) {
                 self.phone_app = Some(app);
                 return ShellAction::Redraw;
+            }
+        }
+        // Row 3: Dynamically discovered installed apps on Phone Home Screen
+        let dyn_count = self.installed_app_count.min(4);
+        let dyn_row_y = grid_y + 2 * row_step;
+        let mdock_top = scr.y + scr.h.saturating_sub(106);
+        if dyn_count > 0 && dyn_row_y + 82 <= mdock_top {
+            for i in 0..dyn_count {
+                let col = i as u32;
+                let icon_r = Rect {
+                    x: scr.x + 12 + col * cell_w + (cell_w.saturating_sub(58)) / 2,
+                    y: dyn_row_y,
+                    w: 58,
+                    h: 58,
+                };
+                if contains(icon_r, x, y) {
+                    return ShellAction::LaunchApp(self.installed_apps[i].exec_path_str());
+                }
             }
         }
         // Mobile Bottom Dock (4 favorites)

@@ -7,9 +7,11 @@ edition = "2024"
 
 [dependencies]
 runtime-abi = { path = "../../dinoforge/runtime/abi" }
+runtime-loom-compiler = { path = "../../runtime/loom-compiler" }
 runtime-loom-gfx = { path = "../../dinoforge/runtime/loom-gfx" }
 runtime-loom-rt = { path = "../../runtime/loom-rt" }
 runtime-loom-ui = { path = "../../runtime/loom-ui" }
+runtime-service-mgr = { path = "../../runtime/service-mgr" }
 runtime-syslib = { path = "../../runtime/syslib" }
 
 [[bin]]
@@ -53,6 +55,14 @@ name = "sessiond"
 path = "src/bin/sessiond.rs"
 
 [[bin]]
+name = "serviced"
+path = "src/bin/serviced.rs"
+
+[[bin]]
+name = "svctl"
+path = "src/bin/svctl.rs"
+
+[[bin]]
 name = "demo-app"
 path = "src/bin/demo_app.rs"
 
@@ -67,6 +77,10 @@ path = "src/bin/gpu_test.rs"
 [[bin]]
 name = "firefox"
 path = "src/bin/firefox.rs"
+
+[[bin]]
+name = "loomc"
+path = "src/bin/loomc.rs"
 
 [profile.release]
 opt-level = "z"

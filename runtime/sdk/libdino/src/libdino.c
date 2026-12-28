@@ -416,7 +416,7 @@ static int alloc_fd(int kind, df_cap_t cap, const char* path) {
     return -1;
 }
 
-int df_open(const char* path, int flags) {
+__attribute__((weak)) int df_open(const char* path, int flags) {
     if (!path) {
         errno = EINVAL;
         return -1;
@@ -433,7 +433,7 @@ int df_open(const char* path, int flags) {
     return alloc_fd(FD_FILE, (df_cap_t)cap, path);
 }
 
-df_ssize_t df_read(int fd, void* buf, size_t count) {
+__attribute__((weak)) df_ssize_t df_read(int fd, void* buf, size_t count) {
     if (fd == 0) {
         return set_errno_if_neg(
             df_syscall6(DF_SYS_DEBUG_READ, (uint64_t)(uintptr_t)buf, count, 1, 0, 0, 0)
@@ -455,7 +455,7 @@ df_ssize_t df_read(int fd, void* buf, size_t count) {
     return set_errno_if_neg(n);
 }
 
-df_ssize_t df_write(int fd, const void* buf, size_t count) {
+__attribute__((weak)) df_ssize_t df_write(int fd, const void* buf, size_t count) {
     if (fd == 1 || fd == 2) {
         return set_errno_if_neg(
             df_syscall6(DF_SYS_DEBUG_WRITE, (uint64_t)(uintptr_t)buf, count, 0, 0, 0, 0)
@@ -477,7 +477,7 @@ df_ssize_t df_write(int fd, const void* buf, size_t count) {
     return set_errno_if_neg(n);
 }
 
-int df_close(int fd) {
+__attribute__((weak)) int df_close(int fd) {
     if (fd < 3 || fd >= 32 || g_fds[fd].kind == FD_FREE) {
         errno = EBADF;
         return -1;
@@ -490,7 +490,7 @@ int df_close(int fd) {
     return 0;
 }
 
-df_off_t df_lseek(int fd, df_off_t offset, int whence) {
+__attribute__((weak)) df_off_t df_lseek(int fd, df_off_t offset, int whence) {
     if (fd < 3 || fd >= 32 || g_fds[fd].kind != FD_FILE) {
         errno = EBADF;
         return -1;
@@ -528,11 +528,11 @@ df_off_t df_lseek(int fd, df_off_t offset, int whence) {
 }
 
 /* Standard POSIX file descriptor aliases */
-int open(const char* path, int flags, ...) { return df_open(path, flags); }
-df_ssize_t read(int fd, void* buf, size_t count) { return df_read(fd, buf, count); }
-df_ssize_t write(int fd, const void* buf, size_t count) { return df_write(fd, buf, count); }
-int close(int fd) { return df_close(fd); }
-df_off_t lseek(int fd, df_off_t offset, int whence) { return df_lseek(fd, offset, whence); }
+__attribute__((weak)) int open(const char* path, int flags, ...) { return df_open(path, flags); }
+__attribute__((weak)) df_ssize_t read(int fd, void* buf, size_t count) { return df_read(fd, buf, count); }
+__attribute__((weak)) df_ssize_t write(int fd, const void* buf, size_t count) { return df_write(fd, buf, count); }
+__attribute__((weak)) int close(int fd) { return df_close(fd); }
+__attribute__((weak)) df_off_t lseek(int fd, df_off_t offset, int whence) { return df_lseek(fd, offset, whence); }
 
 DF_FILE* df_fopen(const char* path, const char* mode) {
     int flags = O_RDONLY;

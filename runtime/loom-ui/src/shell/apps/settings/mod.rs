@@ -206,7 +206,13 @@ impl DinoShell {
                     "Set PIN · 4-Class FBE"
                 }
             }
-            SettingsCategory::Apps => "6 Apps · Static Audit",
+            SettingsCategory::Apps => {
+                if self.installed_app_count > 0 {
+                    "Live ELF + Manifest Audit"
+                } else {
+                    "6 Apps · Static Audit"
+                }
+            }
             SettingsCategory::Users => self.active_user_profile().name,
             SettingsCategory::Battery => self.power.label(),
             SettingsCategory::About => self.device_name_str(),

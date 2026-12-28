@@ -7,27 +7,11 @@
 
 use anyhow::{Context, Result, bail};
 use forge_builder::loom_pipeline::{
-    BUILTIN_CORE_LOOM_SRC, LoomCodeObjectHeader, compile_loom_source,
+    BUILTIN_CORE_LOOM_SRC, LoomCodeObjectHeader, SUPPORTED_TARGETS, compile_loom_source,
 };
 use std::env;
 use std::fs;
 use std::path::PathBuf;
-
-const SUPPORTED_TARGETS: &[(&str, &str)] = &[
-    ("gfx1151", "AMD Radeon 8060S RDNA 3.5 (Ryzen AI Max+ PRO 395 / Strix Halo)"),
-    ("gfx1201", "AMD RDNA 4 discrete GPU"),
-    ("gfx1100", "AMD RDNA 3 GPU"),
-    ("gfx942", "AMD CDNA 3 Instinct MI300"),
-    ("gfx950", "AMD CDNA 4 Instinct"),
-    ("apple-m5-max-gpu", "Apple M5 Max AGX GPU (32/40-core + per-core Neural Accelerators)"),
-    ("adreno_810", "Qualcomm Adreno 810 (Snapdragon 7s Gen 3 / Motorola Edge 70 Fusion)"),
-    ("adreno_830", "Qualcomm Adreno 830 (Snapdragon 8 Elite / Samsung Galaxy S25 Ultra)"),
-    ("gm20b", "NVIDIA Tegra X1 Maxwell sm_53 (Nintendo Switch 1, 256 CUDA cores)"),
-    ("amd-xdna2", "AMD XDNA 2 AIE2P NPU (50 TOPS, Strix Halo)"),
-    ("apple-ane", "Apple Silicon 16-core Neural Engine (M5 Max)"),
-    ("qcom-hexagon-v79", "Qualcomm Hexagon v79 NPU (Snapdragon 8 Elite)"),
-    ("qcom-hexagon-v73", "Qualcomm Hexagon v73 NPU (Snapdragon 7s Gen 3)"),
-];
 
 fn print_usage() {
     eprintln!("DinoForgeOS Loom Compiler (`loomc`)");

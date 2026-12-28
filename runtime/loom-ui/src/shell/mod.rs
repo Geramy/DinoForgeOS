@@ -11,6 +11,7 @@
 pub mod apps;
 pub mod dock;
 pub mod input;
+pub mod installed_apps;
 pub mod lock_screen;
 pub mod menubar;
 pub mod menus;
@@ -20,6 +21,7 @@ pub mod phone_view;
 pub mod tablet_view;
 
 pub use apps::settings::{AppPermEntry, AutoLockTimeout, SettingsCategory, UserProfileEntry};
+pub use installed_apps::{InstalledAppSlot, MAX_DOCK_INSTALLED, MAX_INSTALLED_APPS};
 pub use lock_screen::{PIN_DIGITS, decode_hex, derive_pin_verifier, encode_hex};
 pub use menus::MenuOpen;
 
@@ -366,6 +368,8 @@ pub enum ShellAction<'a> {
     RunAttestation,
     RevokeAppPerm(&'a str),
     FetchUrl(&'a str),
+    /// Launches a dynamically discovered application binary (`exec_path`, e.g. `"/apps/demo/app"`).
+    LaunchApp(&'a str),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -472,6 +476,8 @@ pub struct DinoShell {
     pub settings_category: SettingsCategory,
     pub settings_mobile_detail: bool,
     pub app_perms: [AppPermEntry; 6],
+    pub installed_apps: [InstalledAppSlot; MAX_INSTALLED_APPS],
+    pub installed_app_count: usize,
     pub user_profiles: [UserProfileEntry; 4],
     pub user_profile_count: usize,
     pub active_user_idx: usize,
@@ -702,6 +708,8 @@ impl DinoShell {
             settings_category: SettingsCategory::Security,
             settings_mobile_detail: false,
             app_perms: apps::settings::DEFAULT_APP_PERMS,
+            installed_apps: [InstalledAppSlot::empty(); MAX_INSTALLED_APPS],
+            installed_app_count: 0,
             user_profiles: [
                 UserProfileEntry {
                     uid: 1000,

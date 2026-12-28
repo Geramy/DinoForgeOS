@@ -1,0 +1,22 @@
+[package]
+name = "runtime-loom-compiler"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[features]
+default = ["all-backends"]
+all-backends = [
+    "backend-amd",
+    "backend-apple-agx",
+    "backend-adreno",
+    "backend-maxwell",
+    "backend-npu",
+]
+backend-amd = []
+backend-apple-agx = []
+backend-adreno = []
+backend-maxwell = []
+backend-npu = []
+
+[dependencies]

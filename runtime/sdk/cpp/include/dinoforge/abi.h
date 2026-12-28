@@ -10,8 +10,11 @@
 extern "C" {
 #endif
 
+#ifndef DF_ABI_TYPES_DEFINED
+#define DF_ABI_TYPES_DEFINED 1
 typedef uint32_t df_cap_t;
 typedef intptr_t df_ssize_t;
+#endif
 
 enum df_syscall_nr {
     DF_SYS_DEBUG_WRITE       = 0,
@@ -28,6 +31,8 @@ enum df_syscall_nr {
     DF_SYS_PROC_GET_TLS      = 11,
     DF_SYS_FUTEX_WAIT        = 12,
     DF_SYS_FUTEX_WAKE        = 13,
+    DF_SYS_TASK_WAIT         = 14,
+    DF_SYS_THREAD_CREATE     = 15,
 
     DF_SYS_VMO_CREATE        = 16,
     DF_SYS_VMO_MAP           = 17,
@@ -36,8 +41,12 @@ enum df_syscall_nr {
     DF_SYS_DMA_MAP           = 20,
     DF_SYS_DMA_REMAP         = 21,
     DF_SYS_DMA_UNMAP         = 22,
+    DF_SYS_VMO_MAP_FILE      = 23,
     DF_SYS_DEV_LIST          = 24,
     DF_SYS_DEV_LOOKUP        = 25,
+    DF_SYS_THREAD_JOIN       = 26,
+    DF_SYS_TASK_SPAWN_EX     = 27,
+    DF_SYS_FAULT_HANDLER_REG = 28,
 
     DF_SYS_CHANNEL_CREATE    = 32,
     DF_SYS_CHANNEL_SEND      = 33,
@@ -45,6 +54,7 @@ enum df_syscall_nr {
     DF_SYS_FENCE_CREATE      = 35,
     DF_SYS_FENCE_SIGNAL      = 36,
     DF_SYS_FENCE_WAIT        = 37,
+    DF_SYS_PIPE_CREATE       = 38,
 
     DF_SYS_FS_OPEN           = 48,
     DF_SYS_FS_READ           = 49,
@@ -57,6 +67,10 @@ enum df_syscall_nr {
     DF_SYS_FS_RENAME         = 56,
     DF_SYS_FS_CLONE          = 57,
     DF_SYS_FS_SNAPSHOT       = 58,
+    DF_SYS_FS_SEEK           = 59,
+    DF_SYS_FS_TRUNCATE       = 60,
+    DF_SYS_FS_GETCWD         = 61,
+    DF_SYS_FS_CHDIR          = 62,
 
     DF_SYS_ACCEL_QUERY       = 64,
     DF_SYS_ACCEL_CREATE_Q    = 65,
@@ -102,6 +116,37 @@ enum df_open_flags {
     DF_O_CREATE = 1u << 2,
     DF_O_TRUNC  = 1u << 3,
 };
+
+enum df_seek_whence {
+    DF_SEEK_SET = 0u,
+    DF_SEEK_CUR = 1u,
+    DF_SEEK_END = 2u,
+};
+
+enum df_prot_flags {
+    DF_PROT_R = 1u << 0,
+    DF_PROT_W = 1u << 1,
+    DF_PROT_X = 1u << 2,
+};
+
+#ifndef DF_SPAWN_EX_DESC_DEFINED
+#define DF_SPAWN_EX_DESC_DEFINED 1
+typedef struct df_spawn_ex_desc {
+    uint64_t path_ptr;
+    uint64_t path_len;
+    uint64_t argv_ptr;
+    uint64_t argv_len;
+    uint64_t envp_ptr;
+    uint64_t envp_len;
+    uint32_t stdin_h;
+    uint32_t stdout_h;
+    uint32_t stderr_h;
+} df_spawn_ex_desc_t;
+#endif
+
+#if !defined(__cplusplus) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(df_spawn_ex_desc_t) == 64, "df_spawn_ex_desc_t must match Rust SpawnExDesc");
+#endif
 
 typedef struct df_core_lease_req {
     uint32_t core_id;        /* UINT32_MAX = allocate by class */

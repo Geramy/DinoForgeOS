@@ -17,19 +17,43 @@ extern "C" {
 int main(int argc, char** argv);
 
 /* Standard POSIX errno */
+#ifndef errno
 extern int errno;
+#endif
 
+#ifndef EPERM
 #define EPERM   1
+#endif
+#ifndef ENOENT
 #define ENOENT  2
+#endif
+#ifndef EIO
 #define EIO     5
+#endif
+#ifndef EBADF
 #define EBADF   9
+#endif
+#ifndef EAGAIN
 #define EAGAIN  11
+#endif
+#ifndef ENOMEM
 #define ENOMEM  12
+#endif
+#ifndef EACCES
 #define EACCES  13
+#endif
+#ifndef EBUSY
 #define EBUSY   16
+#endif
+#ifndef EINVAL
 #define EINVAL  22
+#endif
+#ifndef EMFILE
 #define EMFILE  24
+#endif
+#ifndef ENOSYS
 #define ENOSYS  38
+#endif
 
 /* Dynamic Heap (coalescing free-list allocator backed by VmoCreate + VmoMap) */
 void* malloc(size_t size);
@@ -49,17 +73,24 @@ char*  strchr(const char* s, int c);
 char*  strstr(const char* haystack, const char* needle);
 
 /* POSIX fd layer (fd 0/1/2 = console, fd 3+ = DinoFS files or capability sockets) */
+#ifndef O_RDONLY
 #define O_RDONLY 0
 #define O_WRONLY 1
 #define O_RDWR   2
 #define O_CREAT  0x40
 #define O_TRUNC  0x200
+#endif
 
+#ifndef SEEK_SET
 #define SEEK_SET 0
 #define SEEK_CUR 1
 #define SEEK_END 2
+#endif
 
+#ifndef DF_OFF_T_DEFINED
+#define DF_OFF_T_DEFINED 1
 typedef int64_t df_off_t;
+#endif
 
 int        df_open(const char* path, int flags);
 df_ssize_t df_read(int fd, void* buf, size_t count);
