@@ -17,23 +17,51 @@ extern "C" {
 #endif
 
 /* --- Memory Protection & mmap (SpiderMonkey Ion/Baseline JIT + WebRender buffers) --- */
+#ifndef PROT_NONE
 #define PROT_NONE   0x0
+#endif
+#ifndef PROT_READ
 #define PROT_READ   0x1
+#endif
+#ifndef PROT_WRITE
 #define PROT_WRITE  0x2
+#endif
+#ifndef PROT_EXEC
 #define PROT_EXEC   0x4
+#endif
 
+#ifndef MAP_SHARED
 #define MAP_SHARED    0x01
+#endif
+#ifndef MAP_PRIVATE
 #define MAP_PRIVATE   0x02
+#endif
+#ifndef MAP_ANONYMOUS
 #define MAP_ANONYMOUS 0x20
+#endif
+#ifndef MAP_FIXED
 #define MAP_FIXED     0x10
+#endif
+#ifndef MAP_FAILED
 #define MAP_FAILED    ((void*)(intptr_t)-1)
+#endif
 
+#ifndef MADV_NORMAL
 #define MADV_NORMAL     0
+#endif
+#ifndef MADV_DONTNEED
 #define MADV_DONTNEED   4
+#endif
+#ifndef MADV_FREE
 #define MADV_FREE       8
+#endif
 
+#ifndef _SC_PAGESIZE
 #define _SC_PAGESIZE          30
+#endif
+#ifndef _SC_NPROCESSORS_ONLN
 #define _SC_NPROCESSORS_ONLN  84
+#endif
 
 void* df_mmap(void* addr, size_t len, int prot, int flags, int fd, int64_t offset);
 int   df_munmap(void* addr, size_t len);
