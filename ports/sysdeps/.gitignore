@@ -1,0 +1,4 @@
+work/
+*.o
+*.lo
+.DS_Store

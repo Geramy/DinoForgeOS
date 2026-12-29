@@ -37,6 +37,7 @@ class _InstallerWizardPageState extends State<InstallerWizardPage> {
   bool _exclusivePinning = true;
   bool _rebarSparse = true;
   bool _vppProtocolStudio = true;
+  bool _sshRemoteAccess = false;
   String _selectedProfile = 'qemu-x86_64';
 
   @override
@@ -124,6 +125,12 @@ class _InstallerWizardPageState extends State<InstallerWizardPage> {
                   title: const Text('VPP + Protocol Studio Inline L7 Engine'),
                   value: _vppProtocolStudio,
                   onChanged: (v) => setState(() => _vppProtocolStudio = v),
+                ),
+                SwitchListTile(
+                  title: const Text('Enable Remote Access (SSH Server — Off by Default)'),
+                  subtitle: const Text('Requires explicit consent in grants.db; Keys-Only recommended'),
+                  value: _sshRemoteAccess,
+                  onChanged: (v) => setState(() => _sshRemoteAccess = v),
                 ),
               ],
             ),

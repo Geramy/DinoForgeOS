@@ -1,0 +1,27 @@
+name = "dinoforge-rust-app"
+version = "0.1.0"
+arch = "aarch64"
+abi_version = 1
+license = "MIT"
+description = "DinoForgeOS Rust std application"
+publisher_id = "org.dinoforge.dev"
+
+[permissions.fs]
+read_paths = ["/workspace"]
+write_paths = ["/tmp"]
+
+[permissions.ipc]
+requested_services = ["fs"]
+
+[[loom_shaders]]
+name = "compute"
+source = "shaders/compute.loom"
+stage = "compute"
+entry = "vec_add"
+
+[[entrypoints]]
+id = "org.dinoforge.dinoforge-rust-app"
+name = "dinoforge-rust-app"
+exec = "bin/dinoforge-rust-app"
+category = "utilities"
+pin_dock = false

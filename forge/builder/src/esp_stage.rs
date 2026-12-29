@@ -31,6 +31,7 @@ pub fn stage_esp(
     let kernel_elf = efi_df_dir.join("KERNEL.ELF");
     let init_elf = efi_df_dir.join("INIT.ELF");
     let binfs_pack_path = efi_df_dir.join("BINFS.PACK");
+    let sysconfig_bin_path = efi_df_dir.join("SYSCONFIG.BIN");
     let staged_manifest = efi_df_dir.join("MACHINE.TOML");
 
     if let Some(efi_src) = built_efi {
@@ -66,8 +67,16 @@ pub fn stage_esp(
             )
         })?;
     }
-    fs::write(&binfs_pack_path, binfs_pack)
-        .with_context(|| format!("failed to stage {}", binfs_pack_path.display()))?;
+    if !binfs_pack.is_empty() {
+        fs::write(&binfs_pack_path, binfs_pack)
+            .with_context(|| format!("failed to stage {}", binfs_pack_path.display()))?;
+    } else if binfs_pack_path.exists() {
+        let _ = fs::remove_file(&binfs_pack_path);
+    }
+    let sysconfig_blob = forge_codegen::build_sysconfig_blob(manifest)
+        .context("failed to build profile-scaled SysConfigBlob for ESP")?;
+    fs::write(&sysconfig_bin_path, sysconfig_blob.as_bytes())
+        .with_context(|| format!("failed to stage {}", sysconfig_bin_path.display()))?;
     fs::copy(profile_path, &staged_manifest)?;
 
     println!("[forge] Staged ESP at {}", esp_dir.display());

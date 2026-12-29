@@ -10,6 +10,12 @@ pub mod nearby;
 pub mod security;
 pub mod settings;
 pub mod setup;
+pub mod setup_input;
+pub mod setup_security;
+pub mod store;
+pub mod store_actions;
+pub mod store_layout;
+pub mod store_types;
 pub mod terminal;
 
 use crate::layout::Rect;
@@ -29,6 +35,7 @@ impl DinoShell {
             ShellApp::Security => self.draw_security_body(f, body),
             ShellApp::Settings => self.draw_settings_body(f, body),
             ShellApp::Setup => self.draw_setup_body(f, body),
+            ShellApp::Store => self.draw_store_body(f, body),
         }
     }
 }

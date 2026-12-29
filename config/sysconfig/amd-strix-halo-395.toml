@@ -1,0 +1,77 @@
+# Auto-generated /etc/dinoforge/sysconfig.toml by `forge/codegen`
+# Machine: amd-strix-halo-395 (arch=x86_64, form_factor=desktop, cores=32, page_size=4096B, target_ram=65536 MiB)
+
+[meta]
+machine_id = "amd-strix-halo-395"
+form_factor = "desktop"
+abi_version = 1
+generation = 1
+flags = 1
+target_ram_bytes = 68719476736
+min_ram_bytes = 34359738368
+estimated_ram_bytes = 19475988480
+payload_sha256 = "f2079cf7e89d9129781cc5329e1b941785c341ffc889c82ef05a7153010ccd50"
+
+[net]
+max_sockets = 4096
+tcp_rx_buf_bytes = 1048576
+tcp_tx_buf_bytes = 262144
+rx_batch_limit = 512
+ooo_seg_limit = 1024
+udp_rx_buf_bytes = 524288
+arp_cache_entries = 2048
+dns_cache_entries = 2048
+vpp_ring_slots = 8192
+vpp_enabled = true
+tcp_ecn_enabled = true
+
+[mm]
+mmap_min_addr = 65536
+zram_enabled = true
+zram_max_pct = 15
+swap_batch_kb = 1024
+user_stack_kb = 4096
+kernel_stack_kb = 64
+max_vmo_count = 262144
+reclaim_watermark_pct = 10
+dirty_ratio_pct = 25
+page_alloc_reserve_kb = 262144
+hugepages_enabled = true
+oom_kill_enabled = true
+
+[sched]
+grace_window_ns = 1000000
+max_threads = 8192
+max_tasks = 4096
+timeslice_us = 4000
+min_granularity_us = 500
+wakeup_latency_us = 1000
+runqueue_depth_limit = 2048
+rt_bandwidth_pct = 80
+preempt_enabled = true
+idle_halt_enabled = true
+
+[fs]
+max_open_fds = 65536
+dcache_entries = 262144
+page_cache_mb = 8192
+inode_cache_entries = 131072
+journal_buffer_kb = 32768
+readahead_kb = 2048
+max_mounts = 256
+fbe_required = true
+aead_verify_reads = true
+
+[security]
+enforce_wx = true
+enforce_sandbox_consent = true
+enforce_iommu = true
+allow_unsigned_blob = false
+enforce_kaslr = true
+enforce_smep_smap_pan = true
+enforce_fbe_vault_zeroize = true
+enforce_measured_boot = true
+kptr_restrict = true
+dmesg_restrict = true
+min_aslr_entropy_bits = 32
+max_pending_consents = 64

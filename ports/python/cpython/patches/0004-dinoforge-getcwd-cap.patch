@@ -1,0 +1,44 @@
+From: DinoForgeOS Engineering <dev@dinoforge.os>
+Subject: [PATCH 4/4] fileutils/posixmodule: clamp getcwd() buffer length to MAX_CAP_PATH_LEN (256)
+
+DinoForgeOS kernel `FsGetCwd` enforces `valid_user_range(buf, len, MAX_CAP_PATH_LEN=256)`.
+Clamping `_Py_wgetcwd()` and `posix_getcwd()` chunk size to 256 bytes on `__dinoforge__`
+prevents `-EINVAL` during `getpath` startup and `os.getcwd()`.
+
+diff --git a/Modules/posixmodule.c b/Modules/posixmodule.c
+index 212fc94..934769d 100644
+--- a/Modules/posixmodule.c
++++ b/Modules/posixmodule.c
+@@ -4137,8 +4137,13 @@ posix_getcwd(int use_bytes)
+     }
+ 
+     return resobj;
++#else
++#ifdef __dinoforge__
++    /* DinoForgeOS FsGetCwd enforces valid_user_range <= MAX_CAP_PATH_LEN (256). */
++    const size_t chunk = 256;
+ #else
+     const size_t chunk = 1024;
++#endif
+ 
+     char *buf = NULL;
+     char *cwd = NULL;
+diff --git a/Python/fileutils.c b/Python/fileutils.c
+index 9529b14..02c0460 100644
+--- a/Python/fileutils.c
++++ b/Python/fileutils.c
+@@ -2628,8 +2628,14 @@ _Py_wgetcwd(wchar_t *buf, size_t buflen)
+     wchar_t *wname;
+     size_t len;
+ 
++#ifdef __dinoforge__
++    /* DinoForgeOS FsGetCwd enforces valid_user_range <= MAX_CAP_PATH_LEN (256). */
++    if (getcwd(fname, Py_MIN(Py_ARRAY_LENGTH(fname), (size_t)256)) == NULL)
++        return NULL;
++#else
+     if (getcwd(fname, Py_ARRAY_LENGTH(fname)) == NULL)
+         return NULL;
++#endif
+     wname = Py_DecodeLocale(fname, &len);
+     if (wname == NULL)
+         return NULL;

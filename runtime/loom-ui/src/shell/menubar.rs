@@ -192,7 +192,7 @@ impl DinoShell {
                         self.tablet_primary.title()
                     }
                 }
-                ShellMode::Desktop => self.focused_app().map_or("Desktop", |a| a.title()),
+                ShellMode::Desktop => self.focused_window_title(),
             }
         };
         f.push_text(346, 12, 0x7DD3FCFF, 12, true, active_name);

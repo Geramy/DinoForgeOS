@@ -181,4 +181,66 @@ pub mod perm {
         };
         if r < 0 { Err(r) } else { Ok(r != 0) }
     }
+
+    pub fn manage_grant(
+        op: u32,
+        perm_kind: u32,
+        app_id: &str,
+        arg0: u64,
+        spec: &str,
+    ) -> Result<(), isize> {
+        let mut abi = runtime_abi::syscall::PermGrantOpAbi::empty();
+        abi.op = op;
+        abi.perm_kind = perm_kind;
+        let al = app_id.len().min(abi.app_id.len());
+        abi.app_id_len = al as u32;
+        abi.app_id[..al].copy_from_slice(&app_id.as_bytes()[..al]);
+        abi.arg0 = arg0;
+        let sl = spec.len().min(abi.spec.len());
+        abi.spec_len = sl as u32;
+        abi.spec[..sl].copy_from_slice(&spec.as_bytes()[..sl]);
+        let r = unsafe {
+            syscall6(
+                SyscallNr::PermManage,
+                &abi as *const runtime_abi::syscall::PermGrantOpAbi as u64,
+                0,
+                0,
+                0,
+                0,
+                0,
+            )
+        };
+        if r < 0 { Err(r) } else { Ok(()) }
+    }
+
+    pub fn list_grants(out: &mut [u8]) -> Result<usize, isize> {
+        let r = unsafe {
+            syscall6(
+                SyscallNr::PermListGrants,
+                out.as_mut_ptr() as u64,
+                out.len() as u64,
+                0,
+                0,
+                0,
+                0,
+            )
+        };
+        if r < 0 { Err(r) } else { Ok(r as usize) }
+    }
+}
+
+/// Fills `buf` with cryptographically strong random bytes via `SyscallNr::GetRandom` (`121`).
+pub fn getrandom(buf: &mut [u8], flags: u32) -> Result<usize, isize> {
+    let r = unsafe {
+        syscall6(
+            SyscallNr::GetRandom,
+            buf.as_mut_ptr() as u64,
+            buf.len() as u64,
+            flags as u64,
+            0,
+            0,
+            0,
+        )
+    };
+    if r < 0 { Err(r) } else { Ok(r as usize) }
 }

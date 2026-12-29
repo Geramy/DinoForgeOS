@@ -1,0 +1,30 @@
+[package]
+name = "dinopkg"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "DinoForgeOS developer CLI for dinopkg keygen, init, check, pack, submit, and status"
+
+[workspace]
+
+[[bin]]
+name = "dinopkg"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+blake3 = "1"
+clap = { version = "4", features = ["derive", "env"] }
+crypto-bigint = { version = "0.5", default-features = false }
+der = { version = "0.7", features = ["alloc", "oid"] }
+dinopkg-core = { path = "../core" }
+hex = "0.4"
+openssl = "0.10"
+runtime-app-registry = { path = "../../../runtime/app-registry" }
+runtime-loom-compiler = { path = "../../../runtime/loom-compiler" }
+semver = { version = "1", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+toml = "0.8"

@@ -1,0 +1,46 @@
+{
+	admin off
+}
+
+:80 {
+	header {
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+
+	handle /deploy-status {
+		header Content-Type "application/json"
+		respond `{"status":"ready","service":"dinopkg-hub-proxy"}` 200
+	}
+
+	handle {
+		reverse_proxy 127.0.0.1:8080 {
+			flush_interval -1
+			header_up X-Real-IP {remote_host}
+		}
+	}
+}
+
+:443 {
+	tls /etc/caddy/dinopkg-hub.crt /etc/caddy/dinopkg-hub.key
+
+	header {
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		-Server
+	}
+
+	handle /deploy-status {
+		header Content-Type "application/json"
+		respond `{"status":"ready","service":"dinopkg-hub-proxy","tls":"internal"}` 200
+	}
+
+	handle {
+		reverse_proxy 127.0.0.1:8080 {
+			flush_interval -1
+			header_up X-Real-IP {remote_host}
+		}
+	}
+}

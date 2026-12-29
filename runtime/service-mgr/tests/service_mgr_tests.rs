@@ -1,8 +1,9 @@
 use runtime_service_mgr::{
     CallerIdentity, DenyReason, IpcAccessDecision, IpcBroker, MAX_SERVICES, PowerClass, PowerMode,
-    PowerState, PromptReason, RestartPolicy, ServiceState, ServiceSupervisor, ServiceUnit,
-    ServiceVisibility, StateTransition, SupervisorError, ThrottleAction, UnitParseError,
-    compute_backoff_ms, evaluate_power, parse_hex_sha256, parse_unit_toml,
+    PowerState, PromptReason, RestartPolicy, SSHD_UNIT_ID, ServiceState, ServiceSupervisor,
+    ServiceUnit, ServiceVisibility, SshAuthMode, StateTransition, SupervisorError, ThrottleAction,
+    UnitParseError, compute_backoff_ms, default_sshd_unit, evaluate_power, parse_hex_sha256,
+    parse_ssh_grant, parse_unit_toml, upsert_ssh_grant,
 };
 
 const PUB_SYS_HEX: &str = "1111111111111111111111111111111111111111111111111111111111111111";
@@ -638,4 +639,125 @@ fn default_four_service_units_parse_dag_and_throttle_cleanly() {
     assert_eq!(sup.find("sessiond").unwrap().1.throttle.effective_cpu_quota_pct, 100);
     assert_eq!(sup.find("indexer").unwrap().1.throttle.effective_cpu_quota_pct, 40);
     assert_eq!(sup.find("cloudsync").unwrap().1.state, ServiceState::PausedPower);
+}
+
+#[test]
+fn sshd_unit_defaults_disabled_and_respects_enable_disable_by_unit_id() {
+    let userd = parse_unit_toml("name = \"userd\"\nexec = \"/services/userd\"\n").unwrap();
+    let sshd = default_sshd_unit();
+    assert_eq!(sshd.name_str(), "sshd");
+    assert_eq!(sshd.service_id_str(), SSHD_UNIT_ID);
+    assert_eq!(sshd.exec_str(), "/sbin/sshd");
+    assert_eq!(sshd.arg_count(), 2);
+    assert_eq!(sshd.arg_str(0), Some("-D"));
+    assert_eq!(sshd.arg_str(1), Some("-e"));
+    assert!(!sshd.enabled, "sshd must be disabled by default at boot");
+
+    let mut sup = ServiceSupervisor::new();
+    sup.register(userd).unwrap();
+    let sshd_idx = sup.register(sshd).unwrap();
+
+    // Boot state of sshd MUST be Disabled and mark_starting/mark_running must NOT start it.
+    assert_eq!(sup.find("sshd").unwrap().1.state, ServiceState::Disabled);
+    assert_eq!(
+        sup.find_by_name_or_id(SSHD_UNIT_ID).unwrap().1.state,
+        ServiceState::Disabled
+    );
+    assert_eq!(sup.mark_starting(sshd_idx).unwrap(), ServiceState::Disabled);
+    assert_eq!(sup.mark_running(sshd_idx, 999).unwrap(), ServiceState::Disabled);
+
+    // Explicit enable allows starting (Background class runs Throttled under Balanced AC, Running under Performance); disable returns cleanly to Disabled.
+    assert_eq!(sup.set_enabled(SSHD_UNIT_ID, true).unwrap(), ServiceState::Stopped);
+    assert_eq!(sup.mark_starting(sshd_idx).unwrap(), ServiceState::Starting);
+    assert_eq!(sup.mark_running(sshd_idx, 4242).unwrap(), ServiceState::Throttled(4242));
+
+    assert_eq!(sup.set_enabled("sshd", false).unwrap(), ServiceState::Disabled);
+    assert_eq!(sup.find("sshd").unwrap().1.state, ServiceState::Disabled);
+}
+
+#[test]
+fn grants_db_ssh_consent_requires_explicit_opt_in_and_preserves_kernel_grants() {
+    // 1. Absent or empty grants.db -> fails closed (never silently auto-approved).
+    assert!(!parse_ssh_grant("", "admin").granted);
+    assert!(!parse_ssh_grant("# grants\nfirefox:net\n", "admin").granted);
+
+    // 2. Explicit opt-in preserves existing kernel grants and records mode + timestamp.
+    let existing = "# grants\nfirefox:net\napps/demo/app:path:apps/demo/\n!deny:evil:net\n";
+    let mut buf = [0u8; 512];
+    let n1 = upsert_ssh_grant(existing, "admin", true, SshAuthMode::KeysOnly, 123456, &mut buf);
+    assert!(n1 > 0);
+    let db1 = core::str::from_utf8(&buf[..n1]).unwrap();
+    assert!(db1.contains("firefox:net\n"));
+    assert!(db1.contains("apps/demo/app:path:apps/demo/\n"));
+    assert!(db1.contains("!deny:evil:net\n"));
+    let rec1 = parse_ssh_grant(db1, "admin");
+    assert!(rec1.granted);
+    assert!(!rec1.explicit_denied);
+    assert_eq!(rec1.mode, SshAuthMode::KeysOnly);
+    assert_eq!(rec1.timestamp_ns, 123456);
+
+    // 3. Switching mode to PasswordAndKeys updates cleanly without duplicating lines.
+    let mut buf2 = [0u8; 512];
+    let n2 = upsert_ssh_grant(db1, "admin", true, SshAuthMode::PasswordAndKeys, 789000, &mut buf2);
+    let db2 = core::str::from_utf8(&buf2[..n2]).unwrap();
+    assert_eq!(db2.matches("ssh_server_remote_access:admin").count(), 1);
+    let rec2 = parse_ssh_grant(db2, "admin");
+    assert!(rec2.granted);
+    assert_eq!(rec2.mode, SshAuthMode::PasswordAndKeys);
+    assert_eq!(rec2.timestamp_ns, 789000);
+
+    // 4. Explicit disable writes !deny: and parse_ssh_grant rejects access.
+    let mut buf3 = [0u8; 512];
+    let n3 = upsert_ssh_grant(db2, "admin", false, SshAuthMode::KeysOnly, 999000, &mut buf3);
+    let db3 = core::str::from_utf8(&buf3[..n3]).unwrap();
+    let rec3 = parse_ssh_grant(db3, "admin");
+    assert!(!rec3.granted);
+    assert!(rec3.explicit_denied);
+    assert!(db3.contains("firefox:net\n"));
+}
+
+#[test]
+fn collect_service_units_handles_large_listings_and_scoped_dir() {
+    use runtime_service_mgr::collect_service_unit_entries;
+
+    // Build a >4 KiB multi-directory rootfs listing where `config/services/*.toml` appears
+    // well past the old 2048-byte `fs::list` truncation boundary.
+    let mut big_listing = String::new();
+    for i in 0..200 {
+        big_listing.push_str(&format!("usr/lib/libfoo_{i:04}.so\n"));
+    }
+    assert!(big_listing.len() > 2048);
+    big_listing.push_str("config/services/userd.toml\n");
+    big_listing.push_str("config/services/sessiond.toml\n");
+    big_listing.push_str("config/services/sshd.toml\n");
+    big_listing.push_str("config/services/README.md\n");
+    assert!(big_listing.len() > 4096);
+
+    let mut out = [""; 16];
+    let n = collect_service_unit_entries(&big_listing, false, &mut out);
+    assert_eq!(n, 3);
+    assert_eq!(&out[..n], &["userd.toml", "sessiond.toml", "sshd.toml"]);
+
+    // Scoped `list_dir("/config/services")` returns bare filenames without `config/services/`.
+    let scoped_listing = "userd.toml\nsessiond.toml\nsshd.toml\nsubdir/nested.toml\nnotes.txt\n";
+    let mut scoped_out = [""; 16];
+    let m = collect_service_unit_entries(scoped_listing, true, &mut scoped_out);
+    assert_eq!(m, 3);
+    assert_eq!(&scoped_out[..m], &["userd.toml", "sessiond.toml", "sshd.toml"]);
+}
+
+#[test]
+fn default_userd_and_sshd_units_form_valid_dag_without_config_files() {
+    use runtime_service_mgr::default_userd_unit;
+
+    let mut sup = ServiceSupervisor::new();
+    // Register sshd FIRST (so missing userd would trigger MissingDependency{0,0})
+    sup.register(default_sshd_unit()).unwrap();
+    sup.register(default_userd_unit()).unwrap();
+
+    let mut order = [0usize; MAX_SERVICES];
+    let count = sup.compute_start_order(&mut order).unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(sup.get(order[0]).unwrap().unit.name_str(), "userd");
+    assert_eq!(sup.get(order[1]).unwrap().unit.name_str(), "sshd");
 }

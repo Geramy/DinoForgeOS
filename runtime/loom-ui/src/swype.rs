@@ -51,7 +51,7 @@ pub const DICTIONARY: &[&str] = &[
     "dinoforge", "dinopay", "dinofs", "loom", "adreno", "snapdragon", "motorola", "edge",
     "fusion", "apple", "iphone", "ipad", "mac", "macbook", "android", "pixel", "samsung",
     "galaxy", "google", "amd", "ryzen", "intel", "qemu", "rust", "clang", "linux", "netstat",
-    "ping", "dhcp", "curl", "vpp", "ls", "cat", "stat", "accel", "sessiond", "userd", "geramy",
+    "ping", "dhcp", "curl", "vpp", "ls", "cat", "stat", "accel", "sessiond", "userd", "admin",
     "mexico", "paz",
     // Common Spanish words
     "hola", "adios", "gracias", "por", "favor", "buenos", "dias", "buenas", "tardes", "noches",

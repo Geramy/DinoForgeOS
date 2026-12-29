@@ -1,0 +1,1422 @@
+diff --git a/clang/include/clang/Basic/CodeGenOptions.def b/clang/include/clang/Basic/CodeGenOptions.def
+index 41031026c..d1df03d8a 100644
+--- a/clang/include/clang/Basic/CodeGenOptions.def
++++ b/clang/include/clang/Basic/CodeGenOptions.def
+@@ -468,6 +468,9 @@ CODEGENOPT(CtorDtorReturnThis, 1, 0, Benign)
+ /// by the Windows kernel to enable import call optimization.
+ CODEGENOPT(ImportCallOptimization, 1, 0, Benign)
+ 
++/// Emit DinoForgeOS cooperative preemption polls and .dinoforge.sched section.
++CODEGENOPT(DinoForgeSchedHints, 1, 0, Benign)
++
+ /// Controls whether we generate code for static linking of libclosure
+ /// (BlocksRuntime) on Windows.
+ CODEGENOPT(StaticClosure, 1, 0, Benign)
+diff --git a/clang/include/clang/Driver/Options.td b/clang/include/clang/Driver/Options.td
+index 958d0d05a..c5c074dd1 100644
+--- a/clang/include/clang/Driver/Options.td
++++ b/clang/include/clang/Driver/Options.td
+@@ -3913,6 +3913,11 @@ defm plt : BoolFOption<"plt",
+   NegFlag<SetTrue, [], [ClangOption, CC1Option],
+           "Use GOT indirection instead of PLT to make external function calls (x86 only)">,
+   PosFlag<SetFalse>>;
++defm dinoforge_sched_hints : BoolFOption<"dinoforge-sched-hints",
++  CodeGenOpts<"DinoForgeSchedHints">, DefaultFalse,
++  PosFlag<SetTrue, [], [ClangOption, CC1Option],
++          "Emit DinoForgeOS cooperative preemption polls and .dinoforge.sched metadata">,
++  NegFlag<SetFalse, [], [ClangOption, CC1Option]>>;
+ defm ropi : BoolFOption<"ropi",
+   LangOpts<"ROPI">, DefaultFalse,
+   PosFlag<SetTrue, [], [ClangOption, FlangOption, CC1Option],
+diff --git a/clang/lib/CodeGen/BackendUtil.cpp b/clang/lib/CodeGen/BackendUtil.cpp
+index 2f6d4c414..811ebdff3 100644
+--- a/clang/lib/CodeGen/BackendUtil.cpp
++++ b/clang/lib/CodeGen/BackendUtil.cpp
+@@ -66,6 +66,7 @@
+ #include "llvm/Transforms/Instrumentation/AddressSanitizerOptions.h"
+ #include "llvm/Transforms/Instrumentation/BoundsChecking.h"
+ #include "llvm/Transforms/Instrumentation/DataFlowSanitizer.h"
++#include "llvm/Transforms/Instrumentation/DinoForgeSchedHints.h"
+ #include "llvm/Transforms/Instrumentation/GCOVProfiler.h"
+ #include "llvm/Transforms/Instrumentation/HWAddressSanitizer.h"
+ #include "llvm/Transforms/Instrumentation/InstrProfiling.h"
+@@ -1114,6 +1115,14 @@ void EmitAssemblyHelper::RunOptimizationPipeline(
+       });
+     }
+ 
++    if (CodeGenOpts.DinoForgeSchedHints) {
++      PB.registerOptimizerLastEPCallback([](ModulePassManager &MPM,
++                                            OptimizationLevel,
++                                            ThinOrFullLTOPhase) {
++        MPM.addPass(DinoForgeSchedHintsPass());
++      });
++    }
++
+     if (CodeGenOpts.FatLTO) {
+       MPM.addPass(PB.buildFatLTODefaultPipeline(
+           Level, PrepareForThinLTO,
+diff --git a/clang/lib/Driver/ToolChains/Clang.cpp b/clang/lib/Driver/ToolChains/Clang.cpp
+index 626133223..2ea33e95b 100644
+--- a/clang/lib/Driver/ToolChains/Clang.cpp
++++ b/clang/lib/Driver/ToolChains/Clang.cpp
+@@ -6624,6 +6624,8 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
+   Args.AddLastArg(CmdArgs, options::OPT_fzero_call_used_regs_EQ);
+   Args.AddLastArg(CmdArgs, options::OPT_fraw_string_literals,
+                   options::OPT_fno_raw_string_literals);
++  Args.AddLastArg(CmdArgs, options::OPT_fdinoforge_sched_hints,
++                  options::OPT_fno_dinoforge_sched_hints);
+ 
+   if (Args.hasFlag(options::OPT_femulated_tls, options::OPT_fno_emulated_tls,
+                    Triple.hasDefaultEmulatedTLS()))
+diff --git a/lld/ELF/SyntheticSections.cpp b/lld/ELF/SyntheticSections.cpp
+index efec41a73..a02963b7b 100644
+--- a/lld/ELF/SyntheticSections.cpp
++++ b/lld/ELF/SyntheticSections.cpp
+@@ -4058,14 +4058,15 @@ void elf::combineEhSections(Ctx &ctx) {
+     llvm::append_range(eh.dependentSections, sec->dependentSections);
+   }
+ 
+-  if (!ctx.mainPart->armExidx)
+-    return;
+   llvm::erase_if(ctx.inputSections, [&](InputSectionBase *s) {
+     // Ignore dead sections and the partition end marker (.part.end),
+     // whose partition number is out of bounds.
+     if (!s->isLive() || s->partition == 255)
+       return false;
+     Partition &part = s->getPartition(ctx);
++    if (s->kind() == SectionBase::Regular && part.dinoForgeSched &&
++        part.dinoForgeSched->addSection(cast<InputSection>(s)))
++      return true;
+     return s->kind() == SectionBase::Regular && part.armExidx &&
+            part.armExidx->addSection(cast<InputSection>(s));
+   });
+@@ -4627,6 +4628,220 @@ size_t PackageMetadataNote::getSize() const {
+          alignTo(ctx.arg.packageMetadata.size() + 1, 4);
+ }
+ 
++bool DinoForgeSchedSection::addSection(InputSection *sec) {
++  if (sec->name == ".dinoforge.sched.crit") {
++    critInputs.push_back(sec);
++    totalCritBytes += sec->getSize();
++    return true;
++  }
++  if (sec->name == ".dinoforge.sched.sp") {
++    spInputs.push_back(sec);
++    totalSpBytes += sec->getSize();
++    return true;
++  }
++  if (sec->name == ".dinoforge.sched.meta") {
++    metaInputs.push_back(sec);
++    return true;
++  }
++  return false;
++}
++
++template <class ELFT> void DinoForgeSchedSection::writeSched(uint8_t *buf) {
++  struct CritRange {
++    uint64_t start_pc;
++    uint64_t end_pc;
++    uint32_t flags;
++    uint32_t max_cycles;
++  };
++  struct SafePoint {
++    uint64_t pc;
++    uint32_t cost_hint;
++    uint32_t flags;
++  };
++  struct ExecSeg {
++    uint64_t vaddr;
++    uint64_t memsz;
++  };
++
++  auto rd32 = [](const uint8_t *p) -> uint32_t {
++    return read32le(p);
++  };
++  auto rd64 = [](const uint8_t *p) -> uint64_t {
++    return llvm::support::endian::read64le(p);
++  };
++
++  SmallVector<ExecSeg, 4> execSegs;
++  uint64_t minLoadVaddr = UINT64_MAX;
++  for (const auto &phdr : getPartition(ctx).phdrs) {
++    if (phdr->p_type != PT_LOAD)
++      continue;
++    if (phdr->p_vaddr < minLoadVaddr)
++      minLoadVaddr = phdr->p_vaddr;
++    if (phdr->p_flags & PF_X)
++      execSegs.push_back({phdr->p_vaddr, phdr->p_memsz});
++  }
++  if (minLoadVaddr == UINT64_MAX)
++    minLoadVaddr = 0;
++
++  auto inExec = [&](uint64_t pc) -> bool {
++    if (execSegs.empty())
++      return pc != 0;
++    for (const ExecSeg &s : execSegs) {
++      if (pc >= s.vaddr && pc < s.vaddr + s.memsz)
++        return true;
++    }
++    return false;
++  };
++
++  SmallVector<CritRange, 0> crits;
++  SmallVector<SafePoint, 0> sps;
++  uint32_t workloadClass = 0;
++  uint32_t graceHintNs = 25000;
++  uint32_t metaFlags = 0;
++  SmallVector<uint8_t, 256> tmp;
++
++  for (InputSection *sec : critInputs) {
++    tmp.resize(sec->getSize());
++    sec->writeTo<ELFT>(ctx, tmp.data());
++    for (size_t off = 0; off + 24 <= tmp.size(); off += 24) {
++      uint64_t startPc = rd64(tmp.data() + off);
++      uint64_t endPc = rd64(tmp.data() + off + 8);
++      uint32_t cflags = rd32(tmp.data() + off + 16) & 0x0Fu;
++      uint32_t maxCyc = rd32(tmp.data() + off + 20);
++      if (startPc == 0 || endPc <= startPc || (endPc - startPc) > 0x100000ull)
++        continue;
++      if (!inExec(startPc))
++        continue;
++      crits.push_back({startPc, endPc, cflags, maxCyc});
++    }
++  }
++
++  for (InputSection *sec : spInputs) {
++    tmp.resize(sec->getSize());
++    sec->writeTo<ELFT>(ctx, tmp.data());
++    for (size_t off = 0; off + 16 <= tmp.size(); off += 16) {
++      uint64_t pc = rd64(tmp.data() + off);
++      uint32_t cost = rd32(tmp.data() + off + 8);
++      uint32_t sflags = rd32(tmp.data() + off + 12) & 0x07u;
++      if (pc == 0 || !inExec(pc))
++        continue;
++      sps.push_back({pc, cost, sflags});
++    }
++  }
++
++  for (InputSection *sec : metaInputs) {
++    tmp.resize(sec->getSize());
++    sec->writeTo<ELFT>(ctx, tmp.data());
++    for (size_t off = 0; off + 12 <= tmp.size(); off += 12) {
++      uint32_t wc = rd32(tmp.data() + off);
++      uint32_t gh = rd32(tmp.data() + off + 4);
++      uint32_t fl = rd32(tmp.data() + off + 8) & 0x1Fu;
++      if (wc <= 5 && wc != 0 && workloadClass == 0)
++        workloadClass = wc;
++      if (gh > graceHintNs)
++        graceHintNs = gh;
++      metaFlags |= fl;
++    }
++  }
++
++  llvm::sort(crits, [](const CritRange &a, const CritRange &b) {
++    if (a.start_pc != b.start_pc)
++      return a.start_pc < b.start_pc;
++    return a.end_pc < b.end_pc;
++  });
++  SmallVector<CritRange, 0> mergedCrits;
++  for (const CritRange &r : crits) {
++    if (mergedCrits.empty() || r.start_pc > mergedCrits.back().end_pc) {
++      mergedCrits.push_back(r);
++    } else {
++      mergedCrits.back().end_pc = std::max(mergedCrits.back().end_pc, r.end_pc);
++      mergedCrits.back().flags |= r.flags;
++      mergedCrits.back().max_cycles =
++          std::max(mergedCrits.back().max_cycles, r.max_cycles);
++    }
++  }
++
++  llvm::sort(sps, [](const SafePoint &a, const SafePoint &b) {
++    return a.pc < b.pc;
++  });
++  SmallVector<SafePoint, 0> validSps;
++  size_t ri = 0;
++  for (const SafePoint &sp : sps) {
++    if (!validSps.empty() && validSps.back().pc == sp.pc) {
++      validSps.back().flags |= sp.flags;
++      validSps.back().cost_hint = std::min(validSps.back().cost_hint, sp.cost_hint);
++      continue;
++    }
++    while (ri < mergedCrits.size() && mergedCrits[ri].end_pc <= sp.pc)
++      ++ri;
++    if (ri < mergedCrits.size() && sp.pc >= mergedCrits[ri].start_pc &&
++        sp.pc < mergedCrits[ri].end_pc)
++      continue;
++    validSps.push_back(sp);
++  }
++
++  uint32_t critOff = mergedCrits.empty() ? 0u : 64u;
++  uint32_t critBytes = static_cast<uint32_t>(mergedCrits.size() * 24u);
++  uint32_t spOff = validSps.empty() ? 0u : (64u + critBytes);
++  uint32_t spBytes = static_cast<uint32_t>(validSps.size() * 16u);
++  uint32_t totalSize = 64u + critBytes + spBytes;
++
++  uint32_t hdrFlags = (metaFlags & 0x1Fu) | (1u << 0);
++  if (!mergedCrits.empty())
++    hdrFlags |= (1u << 1);
++  else
++    hdrFlags &= ~(1u << 1);
++  if (!validSps.empty())
++    hdrFlags |= (1u << 3);
++  else
++    hdrFlags &= ~(1u << 3);
++  if (ctx.arg.isPic)
++    hdrFlags |= (1u << 2);
++  uint64_t baseVaddr = ctx.arg.isPic ? 0ull : minLoadVaddr;
++  if (workloadClass > 5)
++    workloadClass = 0;
++
++  memset(buf, 0, getSize());
++  write32le(buf + 0, 0x43534644u); // "DFSC"
++  llvm::support::endian::write16le(buf + 4, 1);
++  llvm::support::endian::write16le(buf + 6, 64);
++  write32le(buf + 8, hdrFlags);
++  write32le(buf + 12, workloadClass);
++  write32le(buf + 16, critOff);
++  write32le(buf + 20, static_cast<uint32_t>(mergedCrits.size()));
++  write32le(buf + 24, spOff);
++  write32le(buf + 28, static_cast<uint32_t>(validSps.size()));
++  write32le(buf + 32, totalSize);
++  write32le(buf + 36, 0);
++  write64le(buf + 40, baseVaddr);
++  write32le(buf + 48, graceHintNs);
++  write32le(buf + 52, 0);
++  write64le(buf + 56, 0);
++
++  for (size_t i = 0; i < mergedCrits.size(); ++i) {
++    uint8_t *dst = buf + critOff + i * 24;
++    write64le(dst, mergedCrits[i].start_pc);
++    write64le(dst + 8, mergedCrits[i].end_pc);
++    write32le(dst + 16, mergedCrits[i].flags);
++    write32le(dst + 20, mergedCrits[i].max_cycles);
++  }
++  for (size_t i = 0; i < validSps.size(); ++i) {
++    uint8_t *dst = buf + spOff + i * 16;
++    write64le(dst, validSps[i].pc);
++    write32le(dst + 8, validSps[i].cost_hint);
++    write32le(dst + 12, validSps[i].flags);
++  }
++
++  uint32_t crc = 0xFFFFFFFFu;
++  for (uint32_t i = 0; i < totalSize; ++i) {
++    uint8_t b = (i >= 36 && i < 40) ? 0 : buf[i];
++    crc ^= b;
++    for (int bit = 0; bit < 8; ++bit)
++      crc = (crc & 1u) ? ((crc >> 1) ^ 0x82F63B78u) : (crc >> 1);
++  }
++  write32le(buf + 36, crc ^ 0xFFFFFFFFu);
++}
++
+ // Helper function, return the size of the ULEB128 for 'v', optionally writing
+ // it to `*(buf + offset)` if `buf` is non-null.
+ static size_t computeOrWriteULEB128(uint64_t v, uint8_t *buf, size_t offset) {
+@@ -4879,6 +5094,8 @@ template <class ELFT> void elf::createSyntheticSections(Ctx &ctx) {
+       part.packageMetadataNote = std::make_unique<PackageMetadataNote>(ctx);
+       add(*part.packageMetadataNote);
+     }
++    part.dinoForgeSched = std::make_unique<DinoForgeSchedSection>(ctx);
++    add(*part.dinoForgeSched);
+   }
+ 
+   if (ctx.partitions.size() != 1) {
+@@ -5034,3 +5251,8 @@ template void elf::createSyntheticSections<ELF32LE>(Ctx &);
+ template void elf::createSyntheticSections<ELF32BE>(Ctx &);
+ template void elf::createSyntheticSections<ELF64LE>(Ctx &);
+ template void elf::createSyntheticSections<ELF64BE>(Ctx &);
++
++template void DinoForgeSchedSection::writeSched<ELF32LE>(uint8_t *);
++template void DinoForgeSchedSection::writeSched<ELF32BE>(uint8_t *);
++template void DinoForgeSchedSection::writeSched<ELF64LE>(uint8_t *);
++template void DinoForgeSchedSection::writeSched<ELF64BE>(uint8_t *);
+diff --git a/lld/ELF/SyntheticSections.h b/lld/ELF/SyntheticSections.h
+index 5f0151363..8f97c7ed9 100644
+--- a/lld/ELF/SyntheticSections.h
++++ b/lld/ELF/SyntheticSections.h
+@@ -1429,6 +1429,27 @@ public:
+   size_t getSize() const override;
+ };
+ 
++class DinoForgeSchedSection final : public SyntheticSection {
++public:
++  DinoForgeSchedSection(Ctx &ctx)
++      : SyntheticSection(ctx, ".dinoforge.sched", llvm::ELF::SHT_PROGBITS,
++                         llvm::ELF::SHF_ALLOC, /*addralign=*/8) {}
++  bool addSection(InputSection *sec);
++  bool isNeeded() const override {
++    return !critInputs.empty() || !spInputs.empty() || !metaInputs.empty();
++  }
++  size_t getSize() const override { return 64 + totalCritBytes + totalSpBytes; }
++  void writeTo(uint8_t *buf) override { memset(buf, 0, getSize()); }
++  template <class ELFT> void writeSched(uint8_t *buf);
++
++private:
++  SmallVector<InputSection *, 0> critInputs;
++  SmallVector<InputSection *, 0> spInputs;
++  SmallVector<InputSection *, 0> metaInputs;
++  size_t totalCritBytes = 0;
++  size_t totalSpBytes = 0;
++};
++
+ class MemtagGlobalDescriptors final : public SyntheticSection {
+ public:
+   MemtagGlobalDescriptors(Ctx &ctx)
+@@ -1518,6 +1539,7 @@ struct Partition {
+   std::unique_ptr<MemtagAndroidNote> memtagAndroidNote;
+   std::unique_ptr<MemtagGlobalDescriptors> memtagGlobalDescriptors;
+   std::unique_ptr<PackageMetadataNote> packageMetadataNote;
++  std::unique_ptr<DinoForgeSchedSection> dinoForgeSched;
+   std::unique_ptr<RelocationBaseSection> relaDyn;
+   std::unique_ptr<RelrBaseSection> relrDyn;
+   std::unique_ptr<RelrBaseSection> relrAuthDyn;
+diff --git a/lld/ELF/Writer.cpp b/lld/ELF/Writer.cpp
+index 15909daf5..258d54671 100644
+--- a/lld/ELF/Writer.cpp
++++ b/lld/ELF/Writer.cpp
+@@ -81,6 +81,7 @@ private:
+   void writeSections();
+   void writeSectionsBinary();
+   void writeBuildId();
++  void writeDinoForgeSched();
+ 
+   Ctx &ctx;
+   std::unique_ptr<FileOutputBuffer> &buffer;
+@@ -381,6 +382,7 @@ template <class ELFT> void Writer<ELFT>::run() {
+     // Backfill .note.gnu.build-id section content. This is done at last
+     // because the content is usually a hash value of the entire output file.
+     writeBuildId();
++    writeDinoForgeSched();
+     if (errCount(ctx))
+       return;
+ 
+@@ -3089,6 +3091,16 @@ template <class ELFT> void Writer<ELFT>::writeBuildId() {
+     part.buildId->writeBuildId(output);
+ }
+ 
++template <class ELFT> void Writer<ELFT>::writeDinoForgeSched() {
++  for (Partition &part : ctx.partitions) {
++    if (!part.dinoForgeSched || !part.dinoForgeSched->getParent())
++      continue;
++    part.dinoForgeSched->writeSched<ELFT>(
++        ctx.bufferStart + part.dinoForgeSched->getParent()->offset +
++        part.dinoForgeSched->outSecOff);
++  }
++}
++
+ template void elf::writeResult<ELF32LE>(Ctx &);
+ template void elf::writeResult<ELF32BE>(Ctx &);
+ template void elf::writeResult<ELF64LE>(Ctx &);
+diff --git a/llvm/include/llvm/Transforms/Instrumentation/DinoForgeSchedHints.h b/llvm/include/llvm/Transforms/Instrumentation/DinoForgeSchedHints.h
+new file mode 100644
+index 000000000..acd756a58
+--- /dev/null
++++ b/llvm/include/llvm/Transforms/Instrumentation/DinoForgeSchedHints.h
+@@ -0,0 +1,44 @@
++//===-- DinoForgeSchedHints.h - Cooperative Preemption LLVM Pass -*- C++ -*-===//
++//
++// DinoForgeOS Cooperative Preemption & Scheduling Hints Pass (`DFSC` v1):
++//   - Identifies lock/unlock critical sections (`pthread_mutex_*`, `std::mutex`,
++//     Rust `std::sync::Mutex`, `musl` `__lock`/`__unlock`, or annotated helpers)
++//     and emits relocatable `[start_pc, end_pc)` ranges into `.dinoforge.sched.crit`.
++//   - Inserts branchless `PreemptControlPage::preempt_requested` poll + out-of-line
++//     cold `SyscallNr::YieldSafePoint` (`127`) thunk at outer loop back-edges and
++//     post-unlock safe-points (`cbnz` on AArch64, `test+jnz` on x86_64).
++//   - Leaves tight inner SIMD / vector / compute loops completely uninstrumented
++//     so single-threaded uncontended loop overhead remains < 1%.
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef LLVM_TRANSFORMS_INSTRUMENTATION_DINOFORGESCHEDHINTS_H
++#define LLVM_TRANSFORMS_INSTRUMENTATION_DINOFORGESCHEDHINTS_H
++
++#include "llvm/IR/PassManager.h"
++
++namespace llvm {
++
++struct DinoForgeSchedHintsOptions {
++  bool EmitYieldSyscall = false;
++  bool AutoDetectTargetSyscall = true;
++  uint32_t WorkloadClass = 0; // SchedWorkloadClass::Unspecified
++  uint32_t GraceHintNs = 25000;
++};
++
++class DinoForgeSchedHintsPass : public PassInfoMixin<DinoForgeSchedHintsPass> {
++public:
++  explicit DinoForgeSchedHintsPass(DinoForgeSchedHintsOptions Opts = {})
++      : Opts(Opts) {}
++
++  PreservedAnalyses run(Module &M, ModuleAnalysisManager &MAM);
++
++  static bool isRequired() { return true; }
++
++private:
++  DinoForgeSchedHintsOptions Opts;
++};
++
++} // namespace llvm
++
++#endif // LLVM_TRANSFORMS_INSTRUMENTATION_DINOFORGESCHEDHINTS_H
+diff --git a/llvm/lib/Transforms/Instrumentation/CMakeLists.txt b/llvm/lib/Transforms/Instrumentation/CMakeLists.txt
+index 15fd421a4..f768936e2 100644
+--- a/llvm/lib/Transforms/Instrumentation/CMakeLists.txt
++++ b/llvm/lib/Transforms/Instrumentation/CMakeLists.txt
+@@ -4,6 +4,7 @@ add_llvm_component_library(LLVMInstrumentation
+   CGProfile.cpp
+   ControlHeightReduction.cpp
+   DataFlowSanitizer.cpp
++  DinoForgeSchedHints.cpp
+   GCOVProfiling.cpp
+   BlockCoverageInference.cpp
+   MemProfInstrumentation.cpp
+diff --git a/llvm/lib/Transforms/Instrumentation/DinoForgeSchedHints.cpp b/llvm/lib/Transforms/Instrumentation/DinoForgeSchedHints.cpp
+new file mode 100644
+index 000000000..f8de3715f
+--- /dev/null
++++ b/llvm/lib/Transforms/Instrumentation/DinoForgeSchedHints.cpp
+@@ -0,0 +1,946 @@
++//===-- DinoForgeSchedHints.cpp - Cooperative Preemption LLVM Pass --------===//
++//
++// Implements `-fdinoforge-sched-hints` / `DinoForgeSchedHintsPass`:
++//   1. Detects lock/unlock critical sections (`pthread_mutex_*`, `std::mutex`,
++//      Rust `std::sync::Mutex`, `musl` `__lock`/`__unlock`, etc.), maintains
++//      `PreemptControlPage::in_critical_section` (offset 64), emits exact
++//      relocatable `[start_pc, end_pc)` ranges into `.dinoforge.sched.crit`,
++//      and inserts a post-unlock poll + safe point strictly outside `[start, end)`.
++//   2. Inserts a single branchless `PREEMPT_REQUESTED` (offset 0) poll +
++//      out-of-line cold `SyscallNr::YieldSafePoint` (`127`) thunk at outer loop
++//      back-edges (`cbnz` on AArch64, `test+jnz` on x86_64) while leaving tight
++//      inner SIMD / vector / compute loops 100% uninstrumented.
++//
++// Compatible with both LLVM 21 (Clang/LLD port) and LLVM 23 (rustc plugins).
++//===----------------------------------------------------------------------===//
++
++#ifdef DF_BUILD_PASS_PLUGIN
++#include "DinoForgeSchedHints.h"
++#else
++#include "llvm/Transforms/Instrumentation/DinoForgeSchedHints.h"
++#endif
++
++#include "llvm/ADT/DenseSet.h"
++#include "llvm/ADT/SmallPtrSet.h"
++#include "llvm/ADT/SmallVector.h"
++#include "llvm/Analysis/LoopInfo.h"
++#include "llvm/IR/Attributes.h"
++#include "llvm/IR/BasicBlock.h"
++#include "llvm/IR/Constants.h"
++#include "llvm/IR/Dominators.h"
++#include "llvm/IR/Function.h"
++#include "llvm/IR/GlobalVariable.h"
++#include "llvm/IR/IRBuilder.h"
++#include "llvm/IR/InlineAsm.h"
++#include "llvm/IR/Instructions.h"
++#include "llvm/IR/IntrinsicInst.h"
++#include "llvm/IR/Intrinsics.h"
++#include "llvm/IR/MDBuilder.h"
++#include "llvm/IR/Module.h"
++#include "llvm/Passes/PassBuilder.h"
++#if __has_include("llvm/Plugins/PassPlugin.h")
++#include "llvm/Plugins/PassPlugin.h"
++#else
++#include "llvm/Passes/PassPlugin.h"
++#endif
++#include "llvm/Support/CommandLine.h"
++#include "llvm/Support/raw_ostream.h"
++#include "llvm/TargetParser/Triple.h"
++#include "llvm/Transforms/Utils/BasicBlockUtils.h"
++
++#include <atomic>
++#include <cstdint>
++#include <cstdlib>
++#include <string>
++
++using namespace llvm;
++
++namespace {
++
++// ABI constants mirrored from dinoforge/runtime/abi/src/sched.rs
++constexpr uint32_t DF_SCHED_FLAG_COOP_YIELD = 1u << 0;
++constexpr uint32_t DF_SCHED_FLAG_CRITICAL_SECTIONS = 1u << 1;
++constexpr uint32_t DF_SCHED_FLAG_HAS_SAFE_POINTS = 1u << 3;
++
++constexpr uint32_t DF_SCHED_CRIT_SPINLOCK = 1u << 0;
++constexpr uint32_t DF_SCHED_CRIT_ALLOCATOR = 1u << 1;
++[[maybe_unused]] constexpr uint32_t DF_SCHED_CRIT_ATOMIC_SEQ = 1u << 3;
++
++constexpr uint32_t DF_SCHED_SP_LOOP_BACKEDGE = 1u << 0;
++constexpr uint32_t DF_SCHED_SP_CALL_RETURN = 1u << 1;
++constexpr uint32_t DF_SCHED_SP_EPOCH_BOUNDARY = 1u << 2;
++
++constexpr uint64_t DF_YIELD_EXIT_CRITICAL = 1ull << 0;
++constexpr uint64_t DF_YIELD_ACK_PREEMPT = 1ull << 1;
++
++constexpr uint32_t DF_PREEMPT_PAGE_SIZE = 128;
++constexpr uint32_t DF_PREEMPT_VERSION = 1;
++constexpr uint64_t DF_OFFSET_IN_CRIT = 64;
++constexpr uint64_t DF_OFFSET_YIELD_SEQ = 80;
++
++constexpr uint32_t DF_WORKLOAD_UNSPECIFIED = 0;
++constexpr uint32_t DF_WORKLOAD_LATENCY_CRITICAL = 2;
++constexpr uint32_t DF_WORKLOAD_THROUGHPUT_COMPUTE = 3;
++
++#ifdef DF_BUILD_PASS_PLUGIN
++static cl::opt<bool> ClEnableSchedHints(
++    "dinoforge-sched-hints",
++    cl::desc("Enable DinoForgeOS cooperative preemption hints & .dinoforge.sched"),
++    cl::init(true));
++#else
++static cl::opt<bool> ClEnableSchedHints(
++    "dinoforge-sched-hints",
++    cl::desc("Enable DinoForgeOS cooperative preemption hints & .dinoforge.sched"),
++    cl::init(false));
++#endif
++
++static cl::opt<bool> ClEmitSyscall(
++    "dinoforge-sched-syscall",
++    cl::desc("Emit SyscallNr::YieldSafePoint (127) in cold preemption thunk"),
++    cl::init(false));
++
++static cl::opt<unsigned> ClWorkloadClass(
++    "dinoforge-sched-workload-class",
++    cl::desc("Override .dinoforge.sched workload class (0..5)"),
++    cl::init(0));
++
++static cl::opt<unsigned> ClGraceHintNs(
++    "dinoforge-sched-grace-ns",
++    cl::desc("Override .dinoforge.sched grace_hint_ns"),
++    cl::init(25000));
++
++static std::atomic<uint64_t> GLabelCounter{100000};
++
++uint64_t nextLabelId() {
++  // Reserve pairs [id, id+1] in 100000..999999 to avoid colliding with user asm.
++  uint64_t v = GLabelCounter.fetch_add(2, std::memory_order_relaxed);
++  return 100000u + (v % 800000u);
++}
++
++bool isDinoForgeTriple(const Triple &TT) {
++  std::string S = TT.str();
++  return TT.getOSName().starts_with_insensitive("dinoforge") ||
++         S.find("dinoforge") != std::string::npos;
++}
++
++enum class CritKind {
++  None,
++  Mutex,
++  Spinlock,
++  Allocator,
++};
++
++CritKind classifyLockCallee(StringRef Name) {
++  if (Name.empty())
++    return CritKind::None;
++  if (Name.contains("unlock") || Name.contains("try_lock") ||
++      Name.contains("trylock") || Name.contains("contended"))
++    return CritKind::None;
++  if (Name == "pthread_mutex_lock" || Name == "pthread_rwlock_rdlock" ||
++      Name == "pthread_rwlock_wrlock" || Name == "mtx_lock" ||
++      Name == "__lock" || Name == "dinoforge_sched_crit_begin")
++    return CritKind::Mutex;
++  if (Name == "pthread_spin_lock")
++    return CritKind::Spinlock;
++  // libc++ std::mutex / std::shared_mutex / std::recursive_mutex
++  if ((Name.contains("mutex") || Name.contains("Mutex")) &&
++      (Name.contains("4lockEv") || Name.contains("11lock_sharedEv") ||
++       Name.ends_with("lock") || Name.contains("::lock") ||
++       Name.contains("4lock")))
++    return CritKind::Mutex;
++  // Rust std::sync::Mutex / parking_lot::RawMutex
++  if ((Name.contains("Mutex") || Name.contains("RwLock") ||
++       Name.contains("raw_mutex")) &&
++      Name.contains("lock"))
++    return CritKind::Mutex;
++  return CritKind::None;
++}
++
++bool isUnlockCallee(StringRef Name) {
++  if (Name.empty())
++    return false;
++  if (Name == "pthread_mutex_unlock" || Name == "pthread_rwlock_unlock" ||
++      Name == "pthread_spin_unlock" || Name == "mtx_unlock" ||
++      Name == "__unlock" || Name == "dinoforge_sched_crit_end")
++    return true;
++  if ((Name.contains("mutex") || Name.contains("Mutex")) &&
++      (Name.contains("6unlockEv") || Name.contains("13unlock_sharedEv") ||
++       Name.ends_with("unlock") || Name.contains("::unlock") ||
++       Name.contains("6unlock")))
++    return true;
++  if ((Name.contains("Mutex") || Name.contains("RwLock") ||
++       Name.contains("raw_mutex")) &&
++      Name.contains("unlock"))
++    return true;
++  return false;
++}
++
++bool isRustMutexLockContended(StringRef Name) {
++  return (Name.contains("mutex") || Name.contains("Mutex")) &&
++         Name.contains("lock_contended");
++}
++
++bool isRustMutexWake(StringRef Name) {
++  return (Name.contains("mutex") || Name.contains("Mutex")) &&
++         (Name.ends_with("wake") || Name.contains("4wake"));
++}
++
++BasicBlock *singleNormalContinuation(BasicBlock *BB,
++                                     function_ref<bool(StringRef)> CalleePred) {
++  bool FoundCall = false;
++  for (Instruction &I : *BB) {
++    if (auto *CB = dyn_cast<CallBase>(&I)) {
++      if (const Function *Callee = CB->getCalledFunction()) {
++        if (CalleePred(Callee->getName())) {
++          FoundCall = true;
++          if (auto *Inv = dyn_cast<InvokeInst>(CB))
++            return Inv->getNormalDest();
++        }
++      }
++    }
++  }
++  if (!FoundCall)
++    return nullptr;
++  Instruction *TI = BB->getTerminator();
++#if LLVM_VERSION_MAJOR >= 23
++  if (auto *UB = dyn_cast<UncondBrInst>(TI))
++    return UB->getSuccessor(0);
++#else
++  if (auto *BI = dyn_cast<BranchInst>(TI)) {
++    if (BI->isUnconditional())
++      return BI->getSuccessor(0);
++  }
++#endif
++  return nullptr;
++}
++
++bool hasVectorType(const Value *V) {
++  return V && V->getType()->isVectorTy();
++}
++
++bool loopHasVectorOps(const Loop *L) {
++  if (MDNode *LoopID = L->getLoopID()) {
++    for (const MDOperand &Op : LoopID->operands()) {
++      if (MDNode *MD = dyn_cast_or_null<MDNode>(Op.get())) {
++        if (MD->getNumOperands() >= 1) {
++          if (auto *S = dyn_cast_or_null<MDString>(MD->getOperand(0))) {
++            if (S->getString() == "llvm.loop.isvectorized")
++              return true;
++          }
++        }
++      }
++    }
++  }
++  for (const BasicBlock *BB : L->blocks()) {
++    for (const Instruction &I : *BB) {
++      if (hasVectorType(&I))
++        return true;
++      for (const Value *Op : I.operands()) {
++        if (hasVectorType(Op))
++          return true;
++      }
++    }
++  }
++  return false;
++}
++
++bool loopHasNonIntrinsicCall(const Loop *L) {
++  for (const BasicBlock *BB : L->blocks()) {
++    for (const Instruction &I : *BB) {
++      if (const auto *CB = dyn_cast<CallBase>(&I)) {
++        if (isa<IntrinsicInst>(CB))
++          continue;
++        if (CB->isInlineAsm())
++          continue;
++        if (const Function *Callee = CB->getCalledFunction()) {
++          StringRef Name = Callee->getName();
++          if (Name.starts_with("__df_"))
++            continue;
++        }
++        return true;
++      }
++    }
++  }
++  return false;
++}
++
++struct RuntimeDecls {
++  GlobalVariable *FallbackPage = nullptr;
++  GlobalVariable *CtlPtr = nullptr;
++  Function *YieldThunk = nullptr;
++  MDNode *ColdWeights = nullptr;
++};
++
++RuntimeDecls ensureRuntimeDecls(Module &M, bool EmitSyscall) {
++  LLVMContext &Ctx = M.getContext();
++  const Triple &TT = M.getTargetTriple();
++  RuntimeDecls R;
++
++  MDBuilder MDB(Ctx);
++  R.ColdWeights = MDB.createBranchWeights(1, 2000000);
++
++  // Build 128-byte PreemptControlPage fallback with version=1 (@32), struct_size=128 (@36).
++  ArrayType *PageTy = ArrayType::get(Type::getInt8Ty(Ctx), DF_PREEMPT_PAGE_SIZE);
++  R.FallbackPage = M.getGlobalVariable("__df_preempt_fallback_page");
++  if (!R.FallbackPage) {
++    SmallVector<Constant *, DF_PREEMPT_PAGE_SIZE> Bytes;
++    Bytes.reserve(DF_PREEMPT_PAGE_SIZE);
++    Type *I8 = Type::getInt8Ty(Ctx);
++    for (uint32_t i = 0; i < DF_PREEMPT_PAGE_SIZE; ++i)
++      Bytes.push_back(ConstantInt::get(I8, 0));
++    // version = 1 (little-endian at offset 32)
++    Bytes[32] = ConstantInt::get(I8, DF_PREEMPT_VERSION & 0xFF);
++    // struct_size = 128 (little-endian at offset 36)
++    Bytes[36] = ConstantInt::get(I8, DF_PREEMPT_PAGE_SIZE & 0xFF);
++    Constant *Init = ConstantArray::get(PageTy, Bytes);
++    R.FallbackPage = new GlobalVariable(
++        M, PageTy, /*isConstant=*/false, GlobalValue::LinkOnceODRLinkage, Init,
++        "__df_preempt_fallback_page");
++    R.FallbackPage->setAlignment(Align(64));
++  }
++
++  PointerType *PtrTy = PointerType::getUnqual(Ctx);
++  R.CtlPtr = M.getGlobalVariable("__df_preempt_ctl_ptr");
++  auto TLSMode = TT.isOSBinFormatELF() ? GlobalValue::InitialExecTLSModel
++                                       : GlobalValue::NotThreadLocal;
++  if (!R.CtlPtr) {
++    R.CtlPtr = new GlobalVariable(
++        M, PtrTy, /*isConstant=*/false, GlobalValue::LinkOnceODRLinkage,
++        R.FallbackPage, "__df_preempt_ctl_ptr", nullptr, TLSMode);
++    R.CtlPtr->setAlignment(Align(8));
++  } else if (R.CtlPtr->isDeclaration()) {
++    R.CtlPtr->setLinkage(GlobalValue::LinkOnceODRLinkage);
++    R.CtlPtr->setInitializer(R.FallbackPage);
++    R.CtlPtr->setThreadLocalMode(TLSMode);
++    R.CtlPtr->setAlignment(Align(8));
++  }
++
++  R.YieldThunk = M.getFunction("__df_yield_safepoint_thunk");
++  if (!R.YieldThunk) {
++    FunctionType *FTy =
++        FunctionType::get(Type::getVoidTy(Ctx), {Type::getInt64Ty(Ctx)}, false);
++    R.YieldThunk = Function::Create(FTy, GlobalValue::LinkOnceODRLinkage,
++                                    "__df_yield_safepoint_thunk", &M);
++    R.YieldThunk->addFnAttr(Attribute::NoInline);
++    R.YieldThunk->addFnAttr(Attribute::Cold);
++    R.YieldThunk->addFnAttr(Attribute::NoUnwind);
++
++    BasicBlock *Entry = BasicBlock::Create(Ctx, "entry", R.YieldThunk);
++    IRBuilder<> B(Entry);
++    Value *Flags = R.YieldThunk->getArg(0);
++
++    // Clear in_critical_section hint if EXIT_CRITICAL is requested, bump yield_seq_hint.
++    Value *Ctl = B.CreateLoad(PtrTy, R.CtlPtr, "ctl");
++    Value *ExitBit = B.CreateAnd(Flags, B.getInt64(DF_YIELD_EXIT_CRITICAL));
++    Value *DoClear = B.CreateICmpNE(ExitBit, B.getInt64(0));
++    Value *InCritPtr = B.CreateConstInBoundsGEP1_64(B.getInt8Ty(), Ctl,
++                                                    DF_OFFSET_IN_CRIT, "incritp");
++    Value *CurCrit = B.CreateLoad(B.getInt32Ty(), InCritPtr, "curcrit");
++    Value *NextCrit = B.CreateSelect(DoClear, B.getInt32(0), CurCrit);
++    B.CreateStore(NextCrit, InCritPtr);
++
++    Value *SeqPtr = B.CreateConstInBoundsGEP1_64(B.getInt8Ty(), Ctl,
++                                                 DF_OFFSET_YIELD_SEQ, "seqp");
++    Value *CurSeq = B.CreateLoad(B.getInt64Ty(), SeqPtr, "seq");
++    B.CreateStore(B.CreateAdd(CurSeq, B.getInt64(1)), SeqPtr);
++
++    if (EmitSyscall && TT.isOSBinFormatELF() &&
++        (TT.isAArch64() || TT.getArch() == Triple::x86_64)) {
++      FunctionType *AsmTy =
++          FunctionType::get(B.getInt64Ty(), {B.getInt64Ty()}, false);
++      if (TT.isAArch64()) {
++        InlineAsm *IA = InlineAsm::get(
++            AsmTy, "mov x1, x30\n\tmov x8, #127\n\tsvc #0",
++            "={x0},{x0},~{x1},~{x8},~{memory},~{cc}", /*hasSideEffects=*/true);
++        B.CreateCall(IA, {Flags});
++      } else {
++        InlineAsm *IA = InlineAsm::get(
++            AsmTy, "leaq (%rip), %rsi\n\tmovl $$127, %eax\n\tsyscall",
++            "={rax},{rdi},~{rsi},~{rcx},~{r11},~{memory},~{cc}",
++            /*hasSideEffects=*/true);
++        B.CreateCall(IA, {Flags});
++      }
++    } else {
++      // Host fallback (non-DinoForge OS tests): clear preempt_requested to avoid spinning.
++      StoreInst *ClearReq = B.CreateStore(B.getInt32(0), Ctl);
++      ClearReq->setAtomic(AtomicOrdering::Release);
++    }
++
++    B.CreateRetVoid();
++  }
++
++  return R;
++}
++
++void emitSafePointRecordBefore(Instruction *InsertBefore, uint32_t CostHint,
++                               uint32_t SpFlags, bool IsELF) {
++  if (!IsELF)
++    return;
++  LLVMContext &Ctx = InsertBefore->getContext();
++  uint64_t Lbl = nextLabelId();
++  std::string AsmStr;
++  raw_string_ostream OS(AsmStr);
++  OS << Lbl << ":\n\t"
++     << ".pushsection .dinoforge.sched.sp,\"\",@progbits\n\t"
++     << ".quad " << Lbl << "b\n\t"
++     << ".long " << CostHint << "\n\t"
++     << ".long " << SpFlags << "\n\t"
++     << ".popsection";
++  FunctionType *FTy = FunctionType::get(Type::getVoidTy(Ctx), false);
++  InlineAsm *IA = InlineAsm::get(FTy, OS.str(), "", /*hasSideEffects=*/true);
++  CallInst::Create(IA, {}, "", InsertBefore->getIterator());
++}
++
++void emitCritRangeMarkersInBlock(Instruction *StartBefore,
++                                 Instruction *EndBefore, uint32_t CritFlags,
++                                 uint32_t MaxCyclesHint, bool IsELF) {
++  if (!IsELF)
++    return;
++  LLVMContext &Ctx = StartBefore->getContext();
++  uint64_t StartLbl = nextLabelId();
++  uint64_t EndLbl = StartLbl + 1;
++  FunctionType *FTy = FunctionType::get(Type::getVoidTy(Ctx), false);
++
++  std::string StartStr = std::to_string(StartLbl) + ":";
++  InlineAsm *StartAsm =
++      InlineAsm::get(FTy, StartStr, "", /*hasSideEffects=*/true);
++  CallInst::Create(StartAsm, {}, "", StartBefore->getIterator());
++
++  std::string EndStr;
++  raw_string_ostream OS(EndStr);
++  OS << EndLbl << ":\n\t"
++     << ".pushsection .dinoforge.sched.crit,\"\",@progbits\n\t"
++     << ".quad " << StartLbl << "b\n\t"
++     << ".quad " << EndLbl << "b\n\t"
++     << ".long " << CritFlags << "\n\t"
++     << ".long " << MaxCyclesHint << "\n\t"
++     << ".popsection";
++  InlineAsm *EndAsm = InlineAsm::get(FTy, OS.str(), "", /*hasSideEffects=*/true);
++  CallInst::Create(EndAsm, {}, "", EndBefore->getIterator());
++}
++
++void adjustInCritDepth(Instruction *InsertBefore, Value *CtlPtr, int32_t Delta) {
++  IRBuilder<> B(InsertBefore);
++  Value *InCritPtr = B.CreateConstInBoundsGEP1_64(B.getInt8Ty(), CtlPtr,
++                                                  DF_OFFSET_IN_CRIT, "incritp");
++  Value *Old = B.CreateLoad(B.getInt32Ty(), InCritPtr, "old_crit");
++  Value *New = nullptr;
++  if (Delta > 0) {
++    New = B.CreateAdd(Old, B.getInt32(static_cast<uint32_t>(Delta)), "inc_crit");
++  } else {
++    Value *Gt0 = B.CreateICmpUGT(Old, B.getInt32(0));
++    Value *Dec = B.CreateSub(Old, B.getInt32(1), "dec_crit");
++    New = B.CreateSelect(Gt0, Dec, B.getInt32(0));
++  }
++  StoreInst *St = B.CreateStore(New, InCritPtr);
++  St->setAtomic(AtomicOrdering::Release);
++}
++
++// Inserts a single branchless load of preempt_requested + conditional branch to
++// an out-of-line cold YieldSafePoint thunk before InsertBefore (which must be
++// in the same block, splitting the block cleanly at InsertBefore).
++BasicBlock *insertPollBefore(Instruction *SplitPt, Value *CtlPtr,
++                             const RuntimeDecls &R, uint64_t YieldFlags,
++                             uint32_t SpCost, uint32_t SpFlags, bool IsELF) {
++  LLVMContext &Ctx = SplitPt->getContext();
++  BasicBlock *CurBB = SplitPt->getParent();
++  BasicBlock *JoinBB = CurBB->splitBasicBlock(SplitPt, "df.sp.cont");
++  // Remove unconditional branch inserted at end of CurBB; replace with poll.
++  Instruction *OldBr = CurBB->getTerminator();
++
++  BasicBlock *ColdBB =
++      BasicBlock::Create(Ctx, "df.sp.cold", CurBB->getParent());
++  {
++    IRBuilder<> CB(ColdBB);
++    CB.CreateCall(R.YieldThunk, {CB.getInt64(YieldFlags)});
++    CB.CreateBr(JoinBB);
++  }
++
++  IRBuilder<> B(OldBr);
++  LoadInst *Req = B.CreateLoad(B.getInt32Ty(), CtlPtr, "df.preempt.req");
++  Req->setAtomic(AtomicOrdering::Monotonic);
++  Req->setAlignment(Align(4));
++  Value *Need = B.CreateICmpNE(Req, B.getInt32(0), "df.preempt.need");
++  auto *Br = B.CreateCondBr(Need, ColdBB, JoinBB);
++  Br->setMetadata(LLVMContext::MD_prof, R.ColdWeights);
++  OldBr->eraseFromParent();
++
++  // Record safe point PC right at the start of JoinBB (post-poll / post-crit).
++  emitSafePointRecordBefore(&*JoinBB->getFirstInsertionPt(), SpCost, SpFlags,
++                            IsELF);
++  return JoinBB;
++}
++
++bool blockHasRealInstruction(const BasicBlock *BB, const Instruction *Start,
++                             const Instruction *End) {
++  bool Inside = false;
++  for (const Instruction &I : *BB) {
++    if (&I == Start)
++      Inside = true;
++    if (&I == End)
++      break;
++    if (Inside && !I.isDebugOrPseudoInst())
++      return true;
++  }
++  return false;
++}
++
++} // namespace
++
++PreservedAnalyses DinoForgeSchedHintsPass::run(Module &M,
++                                               ModuleAnalysisManager &MAM) {
++  bool Enabled = ClEnableSchedHints;
++#ifndef DF_BUILD_PASS_PLUGIN
++  Enabled = true; // In-tree invocation explicitly requested via -fdinoforge-sched-hints
++  if (ClEnableSchedHints.getNumOccurrences() > 0 && !ClEnableSchedHints)
++    Enabled = false;
++#endif
++  if (const char *EnvHints = std::getenv("DINOFORGE_SCHED_HINTS")) {
++    if (StringRef(EnvHints) == "0" || StringRef(EnvHints) == "false")
++      Enabled = false;
++    else if (StringRef(EnvHints) == "1" || StringRef(EnvHints) == "true")
++      Enabled = true;
++  }
++  if (!Enabled)
++    return PreservedAnalyses::all();
++
++  const Triple &TT = M.getTargetTriple();
++  if (!TT.isAArch64() && TT.getArch() != Triple::x86_64)
++    return PreservedAnalyses::all();
++
++  bool EmitSyscall =
++      Opts.EmitYieldSyscall ||
++      (Opts.AutoDetectTargetSyscall && isDinoForgeTriple(TT));
++  if (ClEmitSyscall.getNumOccurrences() > 0)
++    EmitSyscall = ClEmitSyscall;
++  else if (const char *EnvSys = std::getenv("DINOFORGE_SCHED_SYSCALL")) {
++    if (StringRef(EnvSys) == "1" || StringRef(EnvSys) == "true")
++      EmitSyscall = true;
++  }
++
++  RuntimeDecls R = ensureRuntimeDecls(M, EmitSyscall);
++  FunctionAnalysisManager &FAM =
++      MAM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
++  PointerType *PtrTy = PointerType::getUnqual(M.getContext());
++
++  bool AnyModified = false;
++  bool SawCritSection = false;
++  bool SawSafePoint = false;
++  bool SawSimdLoop = false;
++
++  SmallVector<Function *, 32> WorkList;
++  for (Function &F : M) {
++    if (F.isDeclaration() || F.getName().starts_with("__df_"))
++      continue;
++    WorkList.push_back(&F);
++  }
++
++  const bool IsELF = TT.isOSBinFormatELF();
++  for (Function *F : WorkList) {
++    bool FuncModified = false;
++    DominatorTree &DT = FAM.getResult<DominatorTreeAnalysis>(*F);
++    LoopInfo &LI = FAM.getResult<LoopAnalysis>(*F);
++
++    // Inspect loops for SIMD classification first.
++    for (Loop *TopL : LI) {
++      SmallVector<Loop *, 8> Stack;
++      Stack.push_back(TopL);
++      while (!Stack.empty()) {
++        Loop *L = Stack.pop_back_val();
++        if (loopHasVectorOps(L))
++          SawSimdLoop = true;
++        for (Loop *Sub : *L)
++          Stack.push_back(Sub);
++      }
++    }
++
++    // 1. Discover lock/unlock critical-section pairs in F (call-based C/C++
++    //    and inlined Rust futex Mutex fast-path cmpxchg/xchg + slow calls).
++    struct LockSite {
++      BasicBlock *StartBB;
++      Instruction *StartAfter; // nullptr => StartBB->getFirstInsertionPt()
++      CritKind Kind;
++    };
++    struct UnlockSite {
++      Instruction *BeforeUnlock;
++      Instruction *PollAnchor; // Instruction after unlock if CallInst, else nullptr
++      BasicBlock *PostUnlockBB; // Normal continuation block for Invoke / futex
++    };
++    SmallVector<LockSite, 8> LockSites;
++    SmallVector<UnlockSite, 8> UnlockSites;
++    DenseMap<Instruction *, size_t> UnlockByInst;
++
++    for (BasicBlock &BB : *F) {
++      AtomicCmpXchgInst *LastCX = nullptr;
++      AtomicRMWInst *LastXchgZero = nullptr;
++      for (Instruction &I : BB) {
++        if (auto *CX = dyn_cast<AtomicCmpXchgInst>(&I)) {
++          LastCX = CX;
++          continue;
++        }
++        if (auto *RMW = dyn_cast<AtomicRMWInst>(&I)) {
++          if (RMW->getOperation() == AtomicRMWInst::Xchg) {
++            if (auto *CI = dyn_cast<ConstantInt>(RMW->getValOperand())) {
++              if (CI->isZero())
++                LastXchgZero = RMW;
++            }
++          }
++          continue;
++        }
++        if (auto *CB = dyn_cast<CallBase>(&I)) {
++          if (const Function *Callee = CB->getCalledFunction()) {
++            if (isUnlockCallee(Callee->getName())) {
++              UnlockSite US;
++              US.BeforeUnlock = CB;
++              if (auto *Inv = dyn_cast<InvokeInst>(CB)) {
++                US.PollAnchor = nullptr;
++                US.PostUnlockBB = Inv->getNormalDest();
++              } else {
++                US.PollAnchor = &*std::next(CB->getIterator());
++                US.PostUnlockBB = nullptr;
++              }
++              UnlockByInst[CB] = UnlockSites.size();
++              UnlockSites.push_back(US);
++            } else {
++              CritKind K = classifyLockCallee(Callee->getName());
++              if (K != CritKind::None) {
++                if (auto *Inv = dyn_cast<InvokeInst>(CB))
++                  LockSites.push_back({Inv->getNormalDest(), nullptr, K});
++                else
++                  LockSites.push_back({&BB, CB, K});
++              }
++            }
++          }
++        }
++      }
++
++      Instruction *TI = BB.getTerminator();
++      BasicBlock *Succ0 = nullptr;
++      BasicBlock *Succ1 = nullptr;
++#if LLVM_VERSION_MAJOR >= 23
++      if (auto *CB = dyn_cast<CondBrInst>(TI)) {
++        Succ0 = CB->getSuccessor(0);
++        Succ1 = CB->getSuccessor(1);
++      }
++#else
++      if (auto *BI = dyn_cast<BranchInst>(TI)) {
++        if (BI->isConditional()) {
++          Succ0 = BI->getSuccessor(0);
++          Succ1 = BI->getSuccessor(1);
++        }
++      }
++#endif
++      if (Succ0 && Succ1) {
++        if (LastCX) {
++          if (singleNormalContinuation(Succ0, isRustMutexLockContended) == Succ1)
++            LockSites.push_back({Succ1, nullptr, CritKind::Mutex});
++          else if (singleNormalContinuation(Succ1, isRustMutexLockContended) == Succ0)
++            LockSites.push_back({Succ0, nullptr, CritKind::Mutex});
++        }
++        if (LastXchgZero) {
++          BasicBlock *PostBB = nullptr;
++          if (singleNormalContinuation(Succ0, isRustMutexWake) == Succ1)
++            PostBB = Succ1;
++          else if (singleNormalContinuation(Succ1, isRustMutexWake) == Succ0)
++            PostBB = Succ0;
++          if (PostBB) {
++            UnlockSite US;
++            US.BeforeUnlock = LastXchgZero;
++            US.PollAnchor = nullptr;
++            US.PostUnlockBB = PostBB;
++            UnlockByInst[LastXchgZero] = UnlockSites.size();
++            UnlockSites.push_back(US);
++          }
++        }
++      }
++    }
++
++    // Load __df_preempt_ctl_ptr lazily in F's entry block if F gets instrumented.
++    LoadInst *CtlPtr = nullptr;
++    auto getOrInsertCtlPtr = [&]() -> Value * {
++      if (CtlPtr)
++        return CtlPtr;
++      IRBuilder<> EB(&F->getEntryBlock(), F->getEntryBlock().getFirstInsertionPt());
++      CtlPtr = EB.CreateLoad(PtrTy, R.CtlPtr, "df.ctl.ptr");
++      return CtlPtr;
++    };
++
++    SmallPtrSet<BasicBlock *, 32> CritBlocks;
++    SmallVector<Instruction *, 8> PostUnlockPollPts;
++
++    for (const LockSite &LS : LockSites) {
++      BasicBlock *StartBB = LS.StartBB;
++      Instruction *StartAfter = LS.StartAfter;
++
++      // Check for same-block unlock first (only when StartAfter is inside StartBB).
++      UnlockSite *SameBBUnlock = nullptr;
++      if (StartAfter) {
++        for (auto It = std::next(StartAfter->getIterator()), E = StartBB->end();
++             It != E; ++It) {
++          auto FIt = UnlockByInst.find(&*It);
++          if (FIt != UnlockByInst.end()) {
++            SameBBUnlock = &UnlockSites[FIt->second];
++            break;
++          }
++        }
++      }
++
++      uint32_t CFlags = (LS.Kind == CritKind::Spinlock) ? DF_SCHED_CRIT_SPINLOCK
++                        : (LS.Kind == CritKind::Allocator)
++                            ? DF_SCHED_CRIT_ALLOCATOR
++                            : DF_SCHED_CRIT_SPINLOCK;
++
++      if (SameBBUnlock) {
++        Value *Ctl = getOrInsertCtlPtr();
++        Instruction *AfterLock = &*std::next(StartAfter->getIterator());
++        adjustInCritDepth(AfterLock, Ctl, +1);
++        adjustInCritDepth(SameBBUnlock->BeforeUnlock, Ctl, -1);
++
++        emitCritRangeMarkersInBlock(AfterLock, SameBBUnlock->BeforeUnlock,
++                                    CFlags, 500, IsELF);
++        CritBlocks.insert(StartBB);
++        if (SameBBUnlock->PollAnchor)
++          PostUnlockPollPts.push_back(SameBBUnlock->PollAnchor);
++        else if (SameBBUnlock->PostUnlockBB &&
++                 !SameBBUnlock->PostUnlockBB->isEHPad())
++          PostUnlockPollPts.push_back(
++              &*SameBBUnlock->PostUnlockBB->getFirstInsertionPt());
++        SawCritSection = true;
++        FuncModified = true;
++        AnyModified = true;
++        continue;
++      }
++
++      // Multi-block critical section: forward reachability from StartBB stopping
++      // at unlocks, intersected with backward reachability from reached unlocks.
++      SmallPtrSet<BasicBlock *, 32> Fwd;
++      SmallVector<BasicBlock *, 16> Queue;
++      SmallVector<UnlockSite *, 8> MatchedUnlocks;
++      Fwd.insert(StartBB);
++      Queue.push_back(StartBB);
++      while (!Queue.empty() && Fwd.size() < 64) {
++        BasicBlock *Cur = Queue.pop_back_val();
++        UnlockSite *FirstUnlock = nullptr;
++        auto It = (Cur == StartBB && StartAfter)
++                      ? std::next(StartAfter->getIterator())
++                      : Cur->begin();
++        for (; It != Cur->end(); ++It) {
++          auto FIt = UnlockByInst.find(&*It);
++          if (FIt != UnlockByInst.end()) {
++            FirstUnlock = &UnlockSites[FIt->second];
++            break;
++          }
++        }
++        if (FirstUnlock) {
++          MatchedUnlocks.push_back(FirstUnlock);
++          continue; // stop expanding past unlock
++        }
++        for (BasicBlock *Succ : successors(Cur)) {
++          if (!Succ->isEHPad() && Fwd.insert(Succ).second)
++            Queue.push_back(Succ);
++        }
++      }
++
++      if (MatchedUnlocks.empty())
++        continue;
++
++      SmallPtrSet<BasicBlock *, 32> Bwd;
++      for (UnlockSite *U : MatchedUnlocks) {
++        BasicBlock *UBB = U->BeforeUnlock->getParent();
++        if (Bwd.insert(UBB).second)
++          Queue.push_back(UBB);
++      }
++      while (!Queue.empty()) {
++        BasicBlock *Cur = Queue.pop_back_val();
++        if (Cur == StartBB)
++          continue;
++        for (BasicBlock *Pred : predecessors(Cur)) {
++          if (Fwd.count(Pred) && Bwd.insert(Pred).second)
++            Queue.push_back(Pred);
++        }
++      }
++
++      Value *Ctl = getOrInsertCtlPtr();
++      Instruction *StartPt = StartAfter
++                                 ? &*std::next(StartAfter->getIterator())
++                                 : &*StartBB->getFirstInsertionPt();
++      adjustInCritDepth(StartPt, Ctl, +1);
++
++      for (BasicBlock *CBB : Bwd) {
++        CritBlocks.insert(CBB);
++        Instruction *Beg =
++            (CBB == StartBB) ? StartPt : &*CBB->getFirstInsertionPt();
++        Instruction *End = CBB->getTerminator();
++        UnlockSite *LocalUnlock = nullptr;
++        for (UnlockSite *U : MatchedUnlocks) {
++          if (U->BeforeUnlock->getParent() == CBB) {
++            LocalUnlock = U;
++            break;
++          }
++        }
++        if (LocalUnlock) {
++          adjustInCritDepth(LocalUnlock->BeforeUnlock, Ctl, -1);
++          End = LocalUnlock->BeforeUnlock;
++          if (!CBB->isEHPad()) {
++            if (LocalUnlock->PollAnchor)
++              PostUnlockPollPts.push_back(LocalUnlock->PollAnchor);
++            else if (LocalUnlock->PostUnlockBB &&
++                     !LocalUnlock->PostUnlockBB->isEHPad())
++              PostUnlockPollPts.push_back(
++                  &*LocalUnlock->PostUnlockBB->getFirstInsertionPt());
++          }
++        }
++        if (Beg != End && blockHasRealInstruction(CBB, Beg, End)) {
++          emitCritRangeMarkersInBlock(Beg, End, CFlags, 500, IsELF);
++        }
++      }
++      SawCritSection = true;
++      FuncModified = true;
++      AnyModified = true;
++    }
++
++    // Insert post-unlock safe-point polls strictly AFTER crit_end / release.
++    SmallPtrSet<BasicBlock *, 16> PolledPostBBs;
++    for (Instruction *PollPt : PostUnlockPollPts) {
++      if (!PollPt || PollPt->getParent()->isEHPad())
++        continue;
++      if (!PolledPostBBs.insert(PollPt->getParent()).second)
++        continue;
++      Value *Ctl = getOrInsertCtlPtr();
++      insertPollBefore(PollPt, Ctl, R,
++                       DF_YIELD_EXIT_CRITICAL | DF_YIELD_ACK_PREEMPT,
++                       /*SpCost=*/0,
++                       DF_SCHED_SP_CALL_RETURN | DF_SCHED_SP_EPOCH_BOUNDARY,
++                       IsELF);
++      SawSafePoint = true;
++      FuncModified = true;
++      AnyModified = true;
++    }
++
++    // 2. Outer loop back-edge polling (ZERO instrumentation inside inner SIMD loops).
++    if (!LI.empty()) {
++      // Recompute DT & LI only if post-unlock splits mutated this function's CFG.
++      if (FuncModified) {
++        DT.recalculate(*F);
++        LI.releaseMemory();
++        LI.analyze(DT);
++      }
++
++      struct BackedgeTarget {
++        BasicBlock *Latch;
++        BasicBlock *Header;
++      };
++      SmallVector<BackedgeTarget, 8> LoopBackedges;
++
++      for (Loop *TopL : LI) {
++        SmallVector<Loop *, 8> Work;
++        Work.push_back(TopL);
++        while (!Work.empty()) {
++          Loop *L = Work.pop_back_val();
++          bool HasSubLoops = !L->getSubLoops().empty();
++          bool IsInnermost = L->isInnermost();
++          bool Skip = false;
++
++          if (IsInnermost) {
++            // Never instrument tight inner SIMD / vector / compute loops!
++            if (L->getParentLoop() != nullptr || loopHasVectorOps(L) ||
++                !loopHasNonIntrinsicCall(L)) {
++              Skip = true;
++            }
++          }
++
++          BasicBlock *Header = L->getHeader();
++          if (!Skip && !CritBlocks.count(Header)) {
++            for (BasicBlock *Pred : predecessors(Header)) {
++              if (L->contains(Pred) && !CritBlocks.count(Pred)) {
++                Instruction *TI = Pred->getTerminator();
++#if LLVM_VERSION_MAJOR >= 23
++                if (isa<CondBrInst, UncondBrInst, SwitchInst>(TI))
++#else
++                if (isa<BranchInst, SwitchInst>(TI))
++#endif
++                  LoopBackedges.push_back({Pred, Header});
++              }
++            }
++          }
++
++          if (HasSubLoops) {
++            for (Loop *Sub : *L)
++              Work.push_back(Sub);
++          }
++        }
++      }
++
++      for (const BackedgeTarget &BT : LoopBackedges) {
++        BasicBlock *EdgeBB = SplitEdge(BT.Latch, BT.Header, &DT, &LI);
++        if (!EdgeBB)
++          continue;
++        Value *Ctl = getOrInsertCtlPtr();
++        insertPollBefore(EdgeBB->getTerminator(), Ctl, R, DF_YIELD_ACK_PREEMPT,
++                         /*SpCost=*/1, DF_SCHED_SP_LOOP_BACKEDGE, IsELF);
++        SawSafePoint = true;
++        FuncModified = true;
++        AnyModified = true;
++      }
++    }
++  }
++
++  // 3. Emit module-level `.dinoforge.sched.meta` descriptor if any hints/loops exist.
++  if (IsELF &&
++      (AnyModified || SawSimdLoop || ClEnableSchedHints.getNumOccurrences() > 0)) {
++    uint32_t WClass = Opts.WorkloadClass;
++    if (ClWorkloadClass.getNumOccurrences() > 0)
++      WClass = ClWorkloadClass;
++    if (WClass == DF_WORKLOAD_UNSPECIFIED) {
++      if (SawCritSection)
++        WClass = DF_WORKLOAD_LATENCY_CRITICAL;
++      else if (SawSimdLoop)
++        WClass = DF_WORKLOAD_THROUGHPUT_COMPUTE;
++      else if (SawSafePoint)
++        WClass = DF_WORKLOAD_THROUGHPUT_COMPUTE;
++    }
++
++    uint32_t GraceNs =
++        (ClGraceHintNs.getNumOccurrences() > 0) ? ClGraceHintNs : Opts.GraceHintNs;
++    uint32_t Flags = DF_SCHED_FLAG_COOP_YIELD;
++    if (SawCritSection)
++      Flags |= DF_SCHED_FLAG_CRITICAL_SECTIONS;
++    if (SawSafePoint)
++      Flags |= DF_SCHED_FLAG_HAS_SAFE_POINTS;
++
++    std::string MetaAsm;
++    raw_string_ostream OS(MetaAsm);
++    OS << ".pushsection .dinoforge.sched.meta,\"\",@progbits\n"
++       << "\t.long " << WClass << "\n"
++       << "\t.long " << GraceNs << "\n"
++       << "\t.long " << Flags << "\n"
++       << ".popsection\n";
++    M.appendModuleInlineAsm(OS.str());
++    AnyModified = true;
++  }
++
++  return AnyModified ? PreservedAnalyses::none() : PreservedAnalyses::all();
++}
++
++#ifdef DF_BUILD_PASS_PLUGIN
++extern "C" LLVM_ATTRIBUTE_WEAK ::llvm::PassPluginLibraryInfo
++llvmGetPassPluginInfo() {
++  return {LLVM_PLUGIN_API_VERSION, "DinoForgeSchedHints", "v1.0",
++          [](PassBuilder &PB) {
++            PB.registerPipelineParsingCallback(
++                [](StringRef Name, ModulePassManager &MPM,
++                   ArrayRef<PassBuilder::PipelineElement>) {
++                  if (Name == "dinoforge-sched-hints") {
++                    MPM.addPass(DinoForgeSchedHintsPass());
++                    return true;
++                  }
++                  return false;
++                });
++            PB.registerOptimizerLastEPCallback(
++                [](ModulePassManager &MPM, OptimizationLevel,
++                   ThinOrFullLTOPhase) {
++                  MPM.addPass(DinoForgeSchedHintsPass());
++                });
++          }};
++}
++#endif

@@ -1,0 +1,8 @@
+# Optional explicit sandbox manifest for /apps/gh/manifest.toml.
+# Leave /apps/gh/ without a manifest.toml when testing interactive
+# PendingConsentQueue ("App: gh -> Network Access") prompting.
+
+[sandbox]
+allow_net = true
+allow_paths = ["apps/gh/", "users/admin/vault/gh/", "etc/ssl/"]
+max_vmo_mib = 128

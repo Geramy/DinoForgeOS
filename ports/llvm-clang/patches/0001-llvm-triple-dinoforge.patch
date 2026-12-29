@@ -1,93 +1,152 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: DinoForgeOS Toolchain Team <toolchain@dinoforge.os>
-Date: Sun, 27 Dec 2026 00:00:00 +0000
-Subject: [PATCH 1/2] [LLVM] Add Triple::DinoForge and non-forking TaskSpawnEx/VMO Support
-
-Adds `llvm::Triple::DinoForge` (`"dinoforge"`) across LLVM TargetParser
-(supporting `aarch64-unknown-dinoforge`, `x86_64-unknown-dinoforge`, and
-`riscv64-unknown-dinoforge` ELF64 targets), plus DinoForgeOS-native
-implementations in `llvm/lib/Support/Unix/Program.inc` (non-forking
-`TaskSpawnEx` / `posix_spawn` + `TaskWait`, zero `fork()`) and
-`llvm/lib/Support/Unix/Memory.inc` (`VmoMapFile` / `df_mmap` + W^X
-`df_mprotect`).
----
- llvm/include/llvm/TargetParser/Triple.h |  4 ++
- llvm/lib/TargetParser/Triple.cpp        |  4 ++
- llvm/lib/Support/Unix/Program.inc       | 94 +++++++++++++++++++++++++
- llvm/lib/Support/Unix/Memory.inc        | 69 ++++++++++++++++++++++
- 4 files changed, 171 insertions(+)
-
 diff --git a/llvm/include/llvm/TargetParser/Triple.h b/llvm/include/llvm/TargetParser/Triple.h
-index 111111111111..222222222222 100644
+index 657f42303..80d0c44ba 100644
 --- a/llvm/include/llvm/TargetParser/Triple.h
 +++ b/llvm/include/llvm/TargetParser/Triple.h
-@@ -220,6 +220,7 @@ public:
-     Contiki,
-     CUDA,       // NVIDIA CUDA
+@@ -203,6 +203,7 @@ public:
+     UnknownOS,
+ 
      Darwin,
 +    DinoForge,  // DinoForgeOS capability microkernel
      DragonFly,
-     DriverKit,
-     ELFIAMCU,
-@@ -735,6 +736,9 @@ public:
-   /// Tests whether the OS is Fuchsia.
-   bool isOSFuchsia() const { return getOS() == Triple::Fuchsia; }
+     FreeBSD,
+     Fuchsia,
+@@ -638,6 +639,11 @@ public:
+     return getOS() == Triple::Fuchsia;
+   }
  
 +  /// Tests whether the OS is DinoForgeOS.
-+  bool isOSDinoForge() const { return getOS() == Triple::DinoForge; }
++  bool isOSDinoForge() const {
++    return getOS() == Triple::DinoForge;
++  }
 +
-   /// Tests whether the OS is DragonFly.
    bool isOSDragonFly() const { return getOS() == Triple::DragonFly; }
  
-diff --git a/llvm/lib/TargetParser/Triple.cpp b/llvm/lib/TargetParser/Triple.cpp
-index 333333333333..444444444444 100644
---- a/llvm/lib/TargetParser/Triple.cpp
-+++ b/llvm/lib/TargetParser/Triple.cpp
-@@ -247,6 +247,7 @@ StringRef Triple::getOSTypeName(OSType Kind) {
-   case Contiki: return "contiki";
-   case CUDA: return "cuda";
-   case Darwin: return "darwin";
-+  case DinoForge: return "dinoforge";
-   case DragonFly: return "dragonfly";
-   case DriverKit: return "driverkit";
-   case ELFIAMCU: return "elfiamcu";
-@@ -646,6 +647,7 @@ static Triple::OSType parseOS(StringRef OSName) {
-     .StartsWith("contiki", Triple::Contiki)
-     .StartsWith("cuda", Triple::CUDA)
-     .StartsWith("darwin", Triple::Darwin)
-+    .StartsWith("dinoforge", Triple::DinoForge)
-     .StartsWith("dragonfly", Triple::DragonFly)
-     .StartsWith("driverkit", Triple::DriverKit)
-     .StartsWith("elfiamcu", Triple::ELFIAMCU)
-@@ -812,6 +814,8 @@ static Triple::ObjectFormatType getDefaultFormat(const Triple &T) {
-   case Triple::Darwin:
-   case Triple::MacOSX:
-     return Triple::MachO;
-+  case Triple::DinoForge:
-+    return Triple::ELF;
-   case Triple::Win32:
-     return Triple::COFF;
-   default:
+   bool isOSSolaris() const {
+@@ -1169,7 +1175,8 @@ public:
+ 
+   /// True if the target uses TLSDESC by default.
+   bool hasDefaultTLSDESC() const {
+-    return isAArch64() || (isAndroid() && isRISCV64()) || isOSFuchsia();
++    return (isAArch64() && !isOSDinoForge()) || (isAndroid() && isRISCV64()) ||
++           isOSFuchsia();
+   }
+ 
+   /// Tests whether the target uses -data-sections as default.
+diff --git a/llvm/lib/Support/Unix/Memory.inc b/llvm/lib/Support/Unix/Memory.inc
+index bac208a7d..c077fb3b7 100644
+--- a/llvm/lib/Support/Unix/Memory.inc
++++ b/llvm/lib/Support/Unix/Memory.inc
+@@ -22,6 +22,11 @@
+ #include <sys/mman.h>
+ #endif
+ 
++#if defined(__dinoforge__)
++#include <dinoforge/abi.h>
++#include <dinoforge/mman.h>
++#endif
++
+ #ifdef __APPLE__
+ #include <mach/mach.h>
+ #endif
+@@ -77,6 +82,40 @@ MemoryBlock Memory::allocateMappedMemory(size_t NumBytes,
+   if (NumBytes == 0)
+     return MemoryBlock();
+ 
++#if defined(__dinoforge__)
++  // DinoForgeOS VMO + strict W^X memory allocator (backed by VmoCreate/VmoMapFile & df_mmap).
++  static const size_t PageSize = Process::getPageSizeEstimate();
++  const size_t NumPages = (NumBytes + PageSize - 1) / PageSize;
++  const size_t AllocBytes = NumPages * PageSize;
++
++  if ((PFlags & MF_WRITE) && (PFlags & MF_EXEC)) {
++    EC = std::error_code(EPERM, std::generic_category());
++    return MemoryBlock();
++  }
++
++  int Prot = PROT_NONE;
++  if (PFlags & MF_READ)
++    Prot |= PROT_READ;
++  if (PFlags & MF_WRITE)
++    Prot |= PROT_WRITE;
++  if (PFlags & MF_EXEC)
++    Prot |= PROT_EXEC;
++
++  void *Addr = df_mmap(NearBlock ? NearBlock->base() : nullptr, AllocBytes, Prot,
++                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++  if (Addr == MAP_FAILED) {
++    EC = std::error_code(ENOMEM, std::generic_category());
++    return MemoryBlock();
++  }
++
++  MemoryBlock Result;
++  Result.Address = Addr;
++  Result.AllocatedSize = AllocBytes;
++  Result.Flags = PFlags;
++  EC = std::error_code();
++  return Result;
++#endif // defined(__dinoforge__)
++
+   // On platforms that have it, we can use MAP_ANON to get a memory-mapped
+   // page without file backing, but we need a fallback of opening /dev/zero
+   // for strictly POSIX platforms instead.
+@@ -152,6 +191,14 @@ std::error_code Memory::releaseMappedMemory(MemoryBlock &M) {
+   if (M.Address == nullptr || M.AllocatedSize == 0)
+     return std::error_code();
+ 
++#if defined(__dinoforge__)
++  if (df_munmap(M.Address, M.AllocatedSize) != 0)
++    return std::error_code(EINVAL, std::generic_category());
++  M.Address = nullptr;
++  M.AllocatedSize = 0;
++  return std::error_code();
++#endif // defined(__dinoforge__)
++
+   if (0 != ::munmap(M.Address, M.AllocatedSize))
+     return errnoAsErrorCode();
+ 
+@@ -170,6 +217,22 @@ std::error_code Memory::protectMappedMemory(const MemoryBlock &M,
+   if (!Flags)
+     return std::error_code(EINVAL, std::generic_category());
+ 
++#if defined(__dinoforge__)
++  if ((Flags & MF_WRITE) && (Flags & MF_EXEC))
++    return std::error_code(EPERM, std::generic_category());
++  int DfProtect = getPosixProtectionFlags(Flags);
++  uintptr_t DfStart =
++      alignAddr((const uint8_t *)M.Address - PageSize.value() + 1, PageSize);
++  uintptr_t DfEnd =
++      alignAddr((const uint8_t *)M.Address + M.AllocatedSize, PageSize);
++  if (df_mprotect(reinterpret_cast<void *>(DfStart), DfEnd - DfStart,
++                  DfProtect) != 0)
++    return std::error_code(EACCES, std::generic_category());
++  if (Flags & MF_EXEC)
++    Memory::InvalidateInstructionCache(M.Address, M.AllocatedSize);
++  return std::error_code();
++#endif // defined(__dinoforge__)
++
+   int Protect = getPosixProtectionFlags(Flags);
+   uintptr_t Start =
+       alignAddr((const uint8_t *)M.Address - PageSize.value() + 1, PageSize);
 diff --git a/llvm/lib/Support/Unix/Program.inc b/llvm/lib/Support/Unix/Program.inc
-index 555555555555..666666666666 100644
+index 4f17b2257..dd5bc8ada 100644
 --- a/llvm/lib/Support/Unix/Program.inc
 +++ b/llvm/lib/Support/Unix/Program.inc
-@@ -42,6 +42,12 @@
- #if HAVE_POSIX_SPAWN
- #include <spawn.h>
+@@ -37,6 +37,12 @@
  #endif
+ #ifdef HAVE_POSIX_SPAWN
+ #include <spawn.h>
++#endif
 +#if defined(__dinoforge__)
 +#include <dinoforge/abi.h>
 +#include <dinoforge/spawn.h>
 +#include <fcntl.h>
 +#include <spawn.h>
-+#endif
  
- namespace {
- struct FDCloser {
-@@ -235,6 +241,51 @@ static bool Execute(ProcessInfo &PI, StringRef Program,
-   // Create a child process.
-   int child = -1;
+ #if defined(__APPLE__)
+ #include <TargetConditionals.h>
+@@ -257,6 +263,52 @@ static bool Execute(ProcessInfo &PI, StringRef Program,
+   }
+ #endif // HAVE_POSIX_SPAWN
  
 +#if defined(__dinoforge__)
 +  // DinoForgeOS is strictly non-forking: never call fork()/vfork().
@@ -101,9 +160,10 @@ index 555555555555..666666666666 100644
 +    if (!Redirects[I])
 +      continue;
 +    int OpenFlags = (I == 0) ? O_RDONLY : (O_WRONLY | O_CREAT | O_TRUNC);
-+    const char *TargetPath = Redirects[I]->empty() ? "/dev/null" : Redirects[I]->data();
-+    if (int Err = posix_spawn_file_actions_addopen(&FileActions, static_cast<int>(I),
-+                                                   TargetPath, OpenFlags, 0666)) {
++    const char *TargetPath =
++        Redirects[I]->empty() ? "/dev/null" : Redirects[I]->data();
++    if (int Err = posix_spawn_file_actions_addopen(
++            &FileActions, static_cast<int>(I), TargetPath, OpenFlags, 0666)) {
 +      posix_spawn_file_actions_destroy(&FileActions);
 +      MakeErrMsg(ErrMsg, "posix_spawn_file_actions_addopen failed", Err);
 +      return false;
@@ -134,21 +194,25 @@ index 555555555555..666666666666 100644
 +  PI.Process = SpawnedPid;
 +  return true;
 +#else
-   switch (child = fork()) {
-     // An error occurred:  Return to the caller.
-     case -1:
-@@ -315,6 +366,7 @@ static bool Execute(ProcessInfo &PI, StringRef Program,
-   PI.Pid = child;
+   // Create a child process.
+   int child = fork();
+   switch (child) {
+@@ -330,6 +382,7 @@ static bool Execute(ProcessInfo &PI, StringRef Program,
    PI.Process = child;
+ 
    return true;
 +#endif // defined(__dinoforge__)
  }
  
  namespace llvm {
-@@ -368,6 +420,48 @@ ProcessInfo llvm::sys::Wait(const ProcessInfo &PI,
-   ProcessInfo WaitResult = PI;
-   WaitResult.ReturnCode = 0;
+@@ -408,7 +461,50 @@ ProcessInfo llvm::sys::Wait(const ProcessInfo &PI,
  
+   // Parent process: Wait for the child process to terminate.
+   int status = 0;
+-  ProcessInfo WaitResult;
++  ProcessInfo WaitResult = PI;
++  WaitResult.ReturnCode = 0;
++
 +#if defined(__dinoforge__)
 +  // Reap child process via DinoForgeOS TaskWait syscall (non-blocking or timed).
 +  int RawStatus = 0;
@@ -190,110 +254,26 @@ index 555555555555..666666666666 100644
 +  WaitResult.ReturnCode = RawStatus;
 +  return WaitResult;
 +#endif // defined(__dinoforge__)
-+
-   int WaitPidOptions = 0;
-   pid_t ChildPid = PI.Pid;
-   if (SecondsToWait) {
-diff --git a/llvm/lib/Support/Unix/Memory.inc b/llvm/lib/Support/Unix/Memory.inc
-index 777777777777..888888888888 100644
---- a/llvm/lib/Support/Unix/Memory.inc
-+++ b/llvm/lib/Support/Unix/Memory.inc
-@@ -34,6 +34,11 @@
- #include <sys/mman.h>
- #endif
- 
-+#if defined(__dinoforge__)
-+#include <dinoforge/abi.h>
-+#include <dinoforge/firefox_posix.h>
-+#endif
-+
- namespace {
- 
- int getPosixProtectionFlags(unsigned Flags) {
-@@ -112,6 +117,41 @@ MemoryBlock Memory::allocateMappedMemory(size_t NumBytes,
-   if (NumBytes == 0)
-     return MemoryBlock();
- 
-+#if defined(__dinoforge__)
-+  // DinoForgeOS VMO + strict W^X memory allocator (backed by VmoCreate/VmoMapFile & df_mmap).
-+  static const size_t PageSize = Process::getPageSizeEstimate();
-+  const size_t NumPages = (NumBytes + PageSize - 1) / PageSize;
-+  const size_t AllocBytes = NumPages * PageSize;
-+
-+  // Enforce W^X: never request PROT_WRITE | PROT_EXEC simultaneously on allocation.
-+  if ((PFlags & MF_WRITE) && (PFlags & MF_EXEC)) {
-+    EC = std::error_code(EPERM, std::generic_category());
-+    return MemoryBlock();
-+  }
-+
-+  int Prot = PROT_NONE;
-+  if (PFlags & MF_READ)
-+    Prot |= PROT_READ;
-+  if (PFlags & MF_WRITE)
-+    Prot |= PROT_WRITE;
-+  if (PFlags & MF_EXEC)
-+    Prot |= PROT_EXEC;
-+
-+  void *Addr = df_mmap(NearBlock ? NearBlock->base() : nullptr, AllocBytes, Prot,
-+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-+  if (Addr == MAP_FAILED) {
-+    EC = std::error_code(ENOMEM, std::generic_category());
-+    return MemoryBlock();
-+  }
-+
-+  MemoryBlock Result;
-+  Result.Address = Addr;
-+  Result.AllocatedSize = AllocBytes;
-+  Result.Flags = PFlags;
-+  EC = std::error_code();
-+  return Result;
-+#endif // defined(__dinoforge__)
-+
-   static const size_t PageSize = Process::getPageSizeEstimate();
-   const size_t NumPages = (NumBytes + PageSize - 1) / PageSize;
- 
-@@ -178,6 +218,14 @@ std::error_code Memory::releaseMappedMemory(MemoryBlock &M) {
-   if (M.Address == nullptr || M.AllocatedSize == 0)
-     return std::error_code();
- 
-+#if defined(__dinoforge__)
-+  if (df_munmap(M.Address, M.AllocatedSize) != 0)
-+    return std::error_code(EINVAL, std::generic_category());
-+  M.Address = nullptr;
-+  M.AllocatedSize = 0;
-+  return std::error_code();
-+#endif // defined(__dinoforge__)
-+
-   if (0 != ::munmap(M.Address, M.AllocatedSize))
-     return std::error_code(errno, std::generic_category());
- 
-@@ -191,6 +239,27 @@ std::error_code Memory::protectMappedMemory(const MemoryBlock &M,
-   if (M.Address == nullptr || M.AllocatedSize == 0)
-     return std::error_code();
- 
-+#if defined(__dinoforge__)
-+  // W^X invariant: flip RW -> RX cleanly for JIT code, reject RWX unconditionally.
-+  if ((Flags & MF_WRITE) && (Flags & MF_EXEC))
-+    return std::error_code(EPERM, std::generic_category());
-+
-+  int Prot = PROT_NONE;
-+  if (Flags & MF_READ)
-+    Prot |= PROT_READ;
-+  if (Flags & MF_WRITE)
-+    Prot |= PROT_WRITE;
-+  if (Flags & MF_EXEC)
-+    Prot |= PROT_EXEC;
-+
-+  if (df_mprotect(M.Address, M.AllocatedSize, Prot) != 0)
-+    return std::error_code(EACCES, std::generic_category());
-+  if (Flags & MF_EXEC)
-+    Memory::InvalidateInstructionCache(M.Address, M.AllocatedSize);
-+  return std::error_code();
-+#endif // defined(__dinoforge__)
-+
-+  // Note: Demand-paged file views in LLVM MappedFileRegion use VmoMapFile via df_mmap.
-   if (!Flags)
-     return std::error_code(EINVAL, std::generic_category());
- 
--- 
-2.47.0
+ #ifndef __Fuchsia__
+   rusage Info;
+   if (ProcStat)
+diff --git a/llvm/lib/TargetParser/Triple.cpp b/llvm/lib/TargetParser/Triple.cpp
+index 0584c941d..1f84abedd 100644
+--- a/llvm/lib/TargetParser/Triple.cpp
++++ b/llvm/lib/TargetParser/Triple.cpp
+@@ -286,6 +286,7 @@ StringRef Triple::getOSTypeName(OSType Kind) {
+   case BridgeOS: return "bridgeos";
+   case CUDA: return "cuda";
+   case Darwin: return "darwin";
++  case DinoForge: return "dinoforge";
+   case DragonFly: return "dragonfly";
+   case DriverKit: return "driverkit";
+   case ELFIAMCU: return "elfiamcu";
+@@ -675,6 +676,7 @@ static Triple::VendorType parseVendor(StringRef VendorName) {
+ static Triple::OSType parseOS(StringRef OSName) {
+   return StringSwitch<Triple::OSType>(OSName)
+     .StartsWith("darwin", Triple::Darwin)
++    .StartsWith("dinoforge", Triple::DinoForge)
+     .StartsWith("dragonfly", Triple::DragonFly)
+     .StartsWith("freebsd", Triple::FreeBSD)
+     .StartsWith("fuchsia", Triple::Fuchsia)

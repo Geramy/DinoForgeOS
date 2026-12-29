@@ -1,13 +1,19 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use forge_manifest::{ArchKind, MachineManifest};
-use std::fs;
+use forge_manifest::MachineManifest;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::{Duration, Instant};
+
+use xtask::build::cmd_build;
+use xtask::hygiene::run_hygiene_cli;
+use xtask::kernel_sig::{attach_kernel_signature_cli, verify_signed_kernel_cli};
+use xtask::mkfs::cmd_mkfs;
+use xtask::pki::{generate_secure_boot_bundle, is_strict_pki_profile, stage_pki_and_ca_bundle};
+use xtask::probe::{cmd_probe, resolve_profile};
+use xtask::qemu::{RunOptions, run_qemu};
+use xtask::qmp::parse_xy;
 
 #[derive(Parser)]
-#[command(name = "xtask", about = "DinoForgeOS build and QEMU runner")]
+#[command(name = "xtask", about = "DinoForgeOS build, PKI, QEMU runner, and CI hygiene CLI")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -17,13 +23,10 @@ struct Cli {
 enum Commands {
     /// Auto-probe host hardware and write/reuse a cached hardware descriptor TOML
     Probe {
-        /// Path to the cached hardware descriptor TOML file
         #[arg(long, default_value = "target/forge/host-machine.toml")]
         cache: PathBuf,
-        /// Force a fresh hardware probe, overwriting any existing cache file
         #[arg(long)]
         refresh: bool,
-        /// Print the generated/cached TOML manifest to stdout
         #[arg(long)]
         print: bool,
     },
@@ -32,17 +35,85 @@ enum Commands {
         #[arg(long, default_value = "qemu-x86_64")]
         profile: String,
     },
+    /// Format and pack a sparse DinoFS disk image offline (`mkfs.dinofs`)
+    Mkfs {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 512)]
+        disk_mb: u64,
+        #[arg(long)]
+        rootfs: Option<PathBuf>,
+        #[arg(long, default_value_t = 4)]
+        alloc_groups: u32,
+    },
+    /// Attach or verify a Tier-0 `.dinoforge.sig` envelope on a kernel ELF64 or ARM64/Switch Image
+    SignKernel {
+        #[arg(long)]
+        input: PathBuf,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        detached_out: Option<PathBuf>,
+        #[arg(long)]
+        sig: Option<PathBuf>,
+        #[arg(long)]
+        oracle_json: Option<PathBuf>,
+        #[arg(long)]
+        cert: Option<PathBuf>,
+        #[arg(long)]
+        chain: Option<PathBuf>,
+        #[arg(long)]
+        root_ca: Option<PathBuf>,
+        #[arg(long)]
+        verify_only: bool,
+    },
+    /// Generate UEFI Secure Boot enrollment bundle (`PK.esl`, `KEK.esl`, `db.esl`, `.cer`) from public certs
+    SecureBootBundle {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        root_ca: Option<PathBuf>,
+        #[arg(long)]
+        tier0_ca: Option<PathBuf>,
+    },
+    /// Audit AGENTS.md hygiene invariants (thin lib.rs, <=400L src, no inline tests, zero dyn/target_arch/secrets)
+    AuditHygiene {
+        /// Fail on any violation including >400L src/ monoliths (default behavior unless --summary)
+        #[arg(long)]
+        strict: bool,
+        /// Print grouped per-rule summary counts (still exits non-zero on hard violations)
+        #[arg(long)]
+        summary: bool,
+    },
     /// Build and boot DinoForgeOS in QEMU with EDK2 UEFI firmware
     Run {
         #[arg(long, default_value = "qemu-x86_64")]
         profile: String,
-        /// Disable graphical window and route serial directly to stdio
         #[arg(long)]
         headless: bool,
-        /// Optional timeout in seconds (useful for automated boot checks)
         #[arg(long)]
         timeout: Option<u64>,
+        #[arg(long)]
+        ram: Option<u32>,
+        #[arg(long, default_value_t = 512)]
+        disk_mb: u64,
+        #[arg(long)]
+        fresh_disk: bool,
+        #[arg(long)]
+        wait_serial: Option<String>,
+        #[arg(long)]
+        screenshot_out: Option<PathBuf>,
+        #[arg(long = "qmp-click", value_name = "X,Y")]
+        qmp_clicks: Vec<String>,
     },
+}
+
+fn resolve_rel(repo_root: &Path, p: PathBuf) -> PathBuf {
+    if p.is_relative() {
+        repo_root.join(p)
+    } else {
+        p
+    }
 }
 
 fn main() -> Result<()> {
@@ -53,372 +124,117 @@ fn main() -> Result<()> {
         .to_path_buf();
 
     match cli.command {
-        Commands::Probe {
-            cache,
-            refresh,
-            print,
+        Commands::Probe { cache, refresh, print } => cmd_probe(&repo_root, cache, refresh, print)?,
+        Commands::Build { profile } => cmd_build(&repo_root, &profile)?,
+        Commands::Mkfs { out, disk_mb, rootfs, alloc_groups } => {
+            cmd_mkfs(&repo_root, out, disk_mb, rootfs, alloc_groups)?;
+        }
+        Commands::SignKernel {
+            input,
+            out,
+            detached_out,
+            sig,
+            oracle_json,
+            cert,
+            chain,
+            root_ca,
+            verify_only,
         } => {
-            let cache_path = if cache.is_relative() {
-                repo_root.join(&cache)
+            let input_abs = resolve_rel(&repo_root, input);
+            let out_abs = out.map(|p| resolve_rel(&repo_root, p));
+            let detached_abs = detached_out.map(|p| resolve_rel(&repo_root, p));
+            let sig_abs = sig.map(|p| resolve_rel(&repo_root, p));
+            let oracle_abs = oracle_json.map(|p| resolve_rel(&repo_root, p));
+            let cert_abs = resolve_rel(
+                &repo_root,
+                cert.unwrap_or_else(|| PathBuf::from("config/certs/dinoforge-tier0-kernel-ca.crt")),
+            );
+            let chain_abs = resolve_rel(
+                &repo_root,
+                chain.unwrap_or_else(|| PathBuf::from("config/certs/dinoforge-root-ca.crt")),
+            );
+            let root_ca_abs = resolve_rel(
+                &repo_root,
+                root_ca.unwrap_or_else(|| PathBuf::from("config/certs/dinoforge-root-ca.crt")),
+            );
+            if verify_only {
+                verify_signed_kernel_cli(&input_abs, detached_abs.as_deref(), &root_ca_abs)?;
+                println!("[xtask] Verified Tier-0 .dinoforge.sig for {}", input_abs.display());
             } else {
-                cache
-            };
-            let hit_cache = !refresh && cache_path.exists();
-            let manifest = forge_probe::probe_or_load_cached_manifest(&cache_path, refresh)?;
-            println!(
-                "[xtask] {} hardware descriptor at {}",
-                if hit_cache {
-                    "Loaded cached"
-                } else {
-                    "Probed & cached"
-                },
-                cache_path.display()
-            );
-            println!(
-                "[xtask] Machine '{}' ({}, target_cpu={}, cores={}, page_size={}, irq={}, iommu={})",
-                manifest.machine.id,
-                manifest.machine.arch.as_str(),
-                manifest.machine.target_cpu,
-                manifest.cpu.cores,
-                manifest.cpu.page_size,
-                manifest.cpu.irq_chip,
-                manifest.cpu.iommu
-            );
-            println!(
-                "[xtask] Detected {} fixed drivers (fingerprint={})",
-                manifest.drivers.fixed.len(),
-                manifest.machine.fingerprint_blake3
-            );
-            for drv in &manifest.drivers.fixed {
-                println!(
-                    "  - {:12} driver={:16} bus={:8} base={:?} irq={:?} bdf={:?}",
-                    drv.name,
-                    drv.driver,
-                    drv.bus,
-                    drv.base.map(|b| format!("0x{b:x}")),
-                    drv.irq,
-                    drv.effective_bdf(),
-                );
-            }
-            if print {
-                let raw = fs::read_to_string(&cache_path)?;
-                println!("\n{raw}");
+                attach_kernel_signature_cli(
+                    &input_abs,
+                    out_abs.as_deref(),
+                    detached_abs.as_deref(),
+                    sig_abs.as_deref(),
+                    oracle_abs.as_deref(),
+                    &cert_abs,
+                    Some(&chain_abs),
+                    &root_ca_abs,
+                )?;
+                println!("[xtask] Attached & verified Tier-0 .dinoforge.sig for {}", input_abs.display());
             }
         }
-        Commands::Build { profile } => {
-            let profile_path = resolve_profile(&repo_root, &profile);
-            forge_builder::build_profile(&repo_root, &profile_path)?;
+        Commands::SecureBootBundle { out, root_ca, tier0_ca } => {
+            let out_abs = resolve_rel(&repo_root, out);
+            let root_abs = resolve_rel(
+                &repo_root,
+                root_ca.unwrap_or_else(|| PathBuf::from("config/certs/dinoforge-root-ca.crt")),
+            );
+            let tier0_abs = resolve_rel(
+                &repo_root,
+                tier0_ca.unwrap_or_else(|| PathBuf::from("config/certs/dinoforge-tier0-kernel-ca.crt")),
+            );
+            generate_secure_boot_bundle(&out_abs, &root_abs, &tier0_abs)?;
+            println!(
+                "[xtask] Generated public UEFI Secure Boot bundle (PK.esl, KEK.esl, db.esl) in {}",
+                out_abs.display()
+            );
+        }
+        Commands::AuditHygiene { strict, summary } => {
+            run_hygiene_cli(&repo_root, strict, summary)?;
         }
         Commands::Run {
             profile,
             headless,
             timeout,
+            ram,
+            disk_mb,
+            fresh_disk,
+            wait_serial,
+            screenshot_out,
+            qmp_clicks,
         } => {
+            let parsed_clicks = qmp_clicks.iter().map(|s| parse_xy(s)).collect::<Result<Vec<_>>>()?;
+            let screenshot_abs = screenshot_out.map(|p| resolve_rel(&repo_root, p));
             let profile_path = resolve_profile(&repo_root, &profile);
             let manifest = MachineManifest::load(&profile_path)?;
             let artifacts = forge_builder::build_profile(&repo_root, &profile_path)?;
-            run_qemu(&repo_root, &manifest, &artifacts.esp_dir, headless, timeout)?;
+            let strict_pki = is_strict_pki_profile(&manifest);
+            let pki_report =
+                stage_pki_and_ca_bundle(&repo_root, &artifacts.rootfs_dir, strict_pki)?;
+            println!(
+                "[xtask] Staged PKI ({} tier certs, {} CA bundles) into {}",
+                pki_report.pki_certs_staged,
+                pki_report.ca_bundles_staged,
+                artifacts.rootfs_dir.display()
+            );
+            run_qemu(
+                &repo_root,
+                &manifest,
+                &artifacts.esp_dir,
+                RunOptions {
+                    headless,
+                    timeout_secs: timeout,
+                    ram_mb: ram,
+                    disk_mb,
+                    fresh_disk,
+                    wait_serial: wait_serial.as_deref(),
+                    screenshot_out: screenshot_abs.as_deref(),
+                    qmp_clicks: &parsed_clicks,
+                    rootfs_dir: Some(&artifacts.rootfs_dir),
+                },
+            )?;
         }
     }
     Ok(())
-}
-
-fn resolve_profile(repo_root: &Path, profile: &str) -> PathBuf {
-    let p = Path::new(profile);
-    if p.exists() {
-        p.to_path_buf()
-    } else if repo_root.join(p).exists() {
-        repo_root.join(p)
-    } else {
-        let sub_path = repo_root
-            .join("dinoforge/forge/profiles")
-            .join(format!("{profile}.toml"));
-        if sub_path.exists() {
-            sub_path
-        } else {
-            repo_root.join("forge/profiles").join(format!("{profile}.toml"))
-        }
-    }
-}
-
-fn find_ovmf_pair() -> Result<(PathBuf, PathBuf)> {
-    let candidates = [
-        (
-            "/opt/homebrew/share/qemu/edk2-x86_64-code.fd",
-            "/opt/homebrew/share/qemu/edk2-i386-vars.fd",
-        ),
-        (
-            "/usr/local/share/qemu/edk2-x86_64-code.fd",
-            "/usr/local/share/qemu/edk2-i386-vars.fd",
-        ),
-        (
-            "/usr/share/OVMF/OVMF_CODE.fd",
-            "/usr/share/OVMF/OVMF_VARS.fd",
-        ),
-        (
-            "/usr/share/edk2/ovmf/OVMF_CODE.fd",
-            "/usr/share/edk2/ovmf/OVMF_VARS.fd",
-        ),
-    ];
-    for (code, vars) in candidates {
-        let code_p = PathBuf::from(code);
-        let vars_p = PathBuf::from(vars);
-        if code_p.exists() && vars_p.exists() {
-            return Ok((code_p, vars_p));
-        }
-    }
-    bail!("could not locate OVMF/EDK2 x86_64 firmware files")
-}
-
-fn find_aavmf_code() -> Result<PathBuf> {
-    let candidates = [
-        "/opt/homebrew/share/qemu/edk2-aarch64-code.fd",
-        "/usr/local/share/qemu/edk2-aarch64-code.fd",
-        "/usr/share/AAVMF/AAVMF_CODE.fd",
-        "/usr/share/edk2/aarch64/QEMU_EFI.fd",
-    ];
-    for code in candidates {
-        let p = PathBuf::from(code);
-        if p.exists() {
-            return Ok(p);
-        }
-    }
-    bail!("could not locate AAVMF/EDK2 aarch64 firmware file")
-}
-
-fn run_qemu(
-    repo_root: &Path,
-    manifest: &MachineManifest,
-    esp_dir: &Path,
-    headless: bool,
-    timeout_secs: Option<u64>,
-) -> Result<()> {
-    let mut cmd = match manifest.machine.arch {
-        ArchKind::X86_64 => {
-            let (ovmf_code, ovmf_vars_template) = find_ovmf_pair()?;
-            let ovmf_vars = repo_root
-                .join("target/forge")
-                .join(&manifest.machine.id)
-                .join("ovmf-vars.fd");
-            if !ovmf_vars.exists() {
-                fs::copy(&ovmf_vars_template, &ovmf_vars)?;
-            }
-
-            let disk_img = repo_root
-                .join("target/forge")
-                .join(&manifest.machine.id)
-                .join("v1-disk.img");
-            let need_new_disk = !disk_img.exists()
-                || fs::metadata(&disk_img).map(|m| m.len()).unwrap_or(0) < 32 * 1024 * 1024;
-            if need_new_disk {
-                let mut img = vec![0u8; 32 * 1024 * 1024];
-                let sig = b"DINOFS_V1_TEST::DinoForgeOS_Block0";
-                img[..sig.len()].copy_from_slice(sig);
-                fs::write(&disk_img, &img)?;
-            }
-
-            let nvme_img = repo_root
-                .join("target/forge")
-                .join(&manifest.machine.id)
-                .join("nvme-disk.img");
-            if !nvme_img.exists() {
-                let mut img = vec![0u8; 2 * 1024 * 1024];
-                let sig = b"DINOFORGE_NVME_2.0_OK::PCIe_Gen4";
-                img[..sig.len()].copy_from_slice(sig);
-                fs::write(&nvme_img, &img)?;
-            }
-
-            let mut c = Command::new("qemu-system-x86_64");
-            c.args([
-                "-machine",
-                "q35",
-                "-cpu",
-                "max",
-                "-smp",
-                &manifest.cpu.cores.to_string(),
-                "-m",
-                "512M",
-                "-no-reboot",
-                "-drive",
-                &format!(
-                    "if=pflash,format=raw,readonly=on,file={}",
-                    ovmf_code.display()
-                ),
-                "-drive",
-                &format!("if=pflash,format=raw,file={}", ovmf_vars.display()),
-                "-drive",
-                &format!("format=raw,file=fat:rw:{}", esp_dir.display()),
-                "-drive",
-                &format!("if=none,id=blk0,format=raw,file={}", disk_img.display()),
-                "-device",
-                "virtio-blk-pci,drive=blk0,disable-legacy=on,disable-modern=off",
-                "-drive",
-                &format!("if=none,id=nvme0,format=raw,file={}", nvme_img.display()),
-                "-device",
-                "nvme,drive=nvme0,serial=DINOFORGE001",
-                "-device",
-                "qemu-xhci,id=xhci0",
-                "-netdev",
-                "user,id=net0,guestfwd=tcp:10.0.2.100:80-cmd:printf 'HTTP/1.0 200 OK\\r\\n\\r\\nDinoForgeOS Live TCP/HTTP OK!'",
-                "-device",
-                "virtio-net-pci,netdev=net0,disable-legacy=on,disable-modern=off",
-                "-netdev",
-                "user,id=net1",
-                "-device",
-                "e1000e,netdev=net1",
-                "-device",
-                "virtio-keyboard-pci,disable-legacy=on,disable-modern=off",
-                "-device",
-                "virtio-tablet-pci,disable-legacy=on,disable-modern=off",
-                "-vga",
-                "none",
-                "-device",
-                "virtio-gpu-pci,disable-legacy=on,disable-modern=off",
-                "-serial",
-                "stdio",
-            ]);
-            c
-        }
-        ArchKind::Aarch64 => {
-            let aavmf_code = find_aavmf_code()?;
-            let qemu_bin = if Path::new("/opt/homebrew/bin/qemu-system-aarch64").exists() {
-                "/opt/homebrew/bin/qemu-system-aarch64"
-            } else {
-                "qemu-system-aarch64"
-            };
-            let disk_img = repo_root
-                .join("target/forge")
-                .join(&manifest.machine.id)
-                .join("v1-disk.img");
-            let need_new_disk = !disk_img.exists()
-                || fs::metadata(&disk_img).map(|m| m.len()).unwrap_or(0) < 32 * 1024 * 1024;
-            if need_new_disk {
-                let mut img = vec![0u8; 32 * 1024 * 1024];
-                let sig = b"DINOFS_V1_TEST::DinoForgeOS_ARM64";
-                img[..sig.len()].copy_from_slice(sig);
-                fs::write(&disk_img, &img)?;
-            }
-            let nvme_img = repo_root
-                .join("target/forge")
-                .join(&manifest.machine.id)
-                .join("nvme-disk.img");
-            if !nvme_img.exists() {
-                let mut img = vec![0u8; 2 * 1024 * 1024];
-                let sig = b"DINOFORGE_NVME_2.0_OK::ARM64_PCI";
-                img[..sig.len()].copy_from_slice(sig);
-                fs::write(&nvme_img, &img)?;
-            }
-            let mut c = Command::new(qemu_bin);
-            if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-                // Native Apple Silicon Hypervisor.framework acceleration (~50x faster than TCG!)
-                c.args([
-                    "-accel",
-                    "hvf",
-                    "-machine",
-                    "virt,gic-version=3,highmem=on",
-                    "-cpu",
-                    "host",
-                ]);
-            } else {
-                c.args(["-machine", "virt,gic-version=3", "-cpu", "cortex-a72"]);
-            }
-            c.args([
-                "-smp",
-                &manifest.cpu.cores.to_string(),
-                "-m",
-                "1024M",
-                "-no-reboot",
-                "-bios",
-                aavmf_code.to_str().unwrap(),
-                // Mount FAT ESP over virtio-scsi so virtio-blk-pci is exclusively the DinoFS disk
-                "-device",
-                "virtio-scsi-pci,id=scsi0",
-                "-drive",
-                &format!("if=none,id=esp,format=raw,file=fat:rw:{}", esp_dir.display()),
-                "-device",
-                "scsi-hd,drive=esp,bus=scsi0.0",
-                "-drive",
-                &format!("if=none,id=blk0,format=raw,file={}", disk_img.display()),
-                "-device",
-                "virtio-blk-pci,drive=blk0,disable-legacy=on,disable-modern=off",
-                "-drive",
-                &format!("if=none,id=nvme0,format=raw,file={}", nvme_img.display()),
-                "-device",
-                "nvme,drive=nvme0,serial=DINOFORGEARM1",
-                "-netdev",
-                "user,id=net0,guestfwd=tcp:10.0.2.100:80-cmd:printf 'HTTP/1.0 200 OK\\r\\n\\r\\nDinoForgeOS Live TCP/HTTP OK!'",
-                "-device",
-                "virtio-net-pci,netdev=net0,disable-legacy=on,disable-modern=off",
-                "-device",
-                "virtio-keyboard-pci,disable-legacy=on,disable-modern=off",
-                "-device",
-                "virtio-tablet-pci,disable-legacy=on,disable-modern=off",
-                "-vga",
-                "none",
-                "-device",
-                "virtio-gpu-pci,disable-legacy=on,disable-modern=off",
-                "-serial",
-                "stdio",
-            ]);
-            c
-        }
-        ArchKind::Riscv64 => {
-            let qemu_bin = if Path::new("/opt/homebrew/bin/qemu-system-riscv64").exists() {
-                "/opt/homebrew/bin/qemu-system-riscv64"
-            } else {
-                "qemu-system-riscv64"
-            };
-            let kernel_elf = esp_dir.join("EFI/DINOFORGE/KERNEL.ELF");
-            let mut c = Command::new(qemu_bin);
-            c.args([
-                "-machine",
-                "virt",
-                "-smp",
-                &manifest.cpu.cores.to_string(),
-                "-m",
-                "512M",
-                "-bios",
-                "default",
-                "-kernel",
-                kernel_elf.to_str().unwrap(),
-                "-serial",
-                "stdio",
-            ]);
-            c
-        }
-    };
-
-    if headless {
-        cmd.args(["-display", "none"]);
-    }
-
-    println!(
-        "[xtask] Launching QEMU ({}) for '{}'...",
-        manifest.machine.arch.as_str(),
-        manifest.machine.id
-    );
-    if let Some(secs) = timeout_secs {
-        let mut child = cmd.spawn().context("failed to spawn QEMU")?;
-        let deadline = Instant::now() + Duration::from_secs(secs);
-        loop {
-            if let Some(status) = child.try_wait()? {
-                if !status.success() {
-                    bail!("QEMU exited early with status {status}");
-                }
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Ok(());
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    } else {
-        let status = cmd.status().context("failed to execute QEMU")?;
-        if !status.success() {
-            bail!("QEMU exited with status {status}");
-        }
-        Ok(())
-    }
 }

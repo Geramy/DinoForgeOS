@@ -3,16 +3,15 @@
 //! Runs automatically on first boot across Desktop, Laptop, Tablet, and Phone form factors!
 
 use crate::elements::primitives::{
-    contains, draw_button, draw_card, draw_pill, draw_progress_bar, draw_toggle_switch,
+    draw_button, draw_card, draw_pill, draw_toggle_switch,
 };
 use crate::layout::Rect;
 use crate::phone::PhoneLanguage;
 use crate::shell::{
-    DIRTY_DOCK, DIRTY_TOPBAR, DinoShell, ModernFrame, SETUP_COUNTRIES, SETUP_WIFIS, ShellAction,
-    ShellApp, ShellMode,
+    DinoShell, ModernFrame, SETUP_COUNTRIES, SETUP_WIFIS,
 };
 use runtime_abi::syscall::{
-    GFX_OP_CIRCLE, GFX_OP_ICON, ICON_CHECK, ICON_FINGERPRINT, ICON_WIFI, LoomGfxCmd,
+    GFX_OP_ICON, ICON_CHECK, ICON_WIFI, LoomGfxCmd,
 };
 
 impl DinoShell {
@@ -157,7 +156,7 @@ impl DinoShell {
                     self.device_name_str(),
                 );
 
-                let presets = ["Geramy's Edge 70", "DinoForge Pro", "La Paz Mobile"];
+                let presets = ["DinoForge Edge 70", "DinoForge Pro", "La Paz Mobile"];
                 let pw = (body.w.saturating_sub(16)) / 3;
                 for (i, &name) in presets.iter().enumerate() {
                     let pr = Rect {
@@ -255,189 +254,14 @@ impl DinoShell {
                     draw_toggle_switch(f, row.x + row.w.saturating_sub(58), row.y + 11, *on);
                 }
             }
-            3 => {
-                f.push_text(body.x, body.y + 36, 0xF8FAFCFF, 22, true, "Lock Screen PIN & Biometrics");
-                let pin_status = if self.pin_configured && self.setup_pin_stage == 2 {
-                    "6-Digit PIN Enrolled · Hardware FBE Bound"
-                } else if self.setup_pin_mismatch {
-                    "PINs did not match · Enter a 6-digit PIN again"
-                } else if self.setup_pin_stage == 1 {
-                    "Confirm your 6-digit Lock Screen PIN"
-                } else {
-                    "Create a 6-digit PIN (tap keypad or type digits)"
-                };
-                f.push_text(
-                    body.x,
-                    body.y + 64,
-                    if self.setup_pin_mismatch {
-                        0xFDA4AFFF
-                    } else if self.pin_configured && self.setup_pin_stage == 2 {
-                        0x34D399FF
-                    } else {
-                        0x94A3B8FF
-                    },
-                    12,
-                    self.setup_pin_mismatch || (self.pin_configured && self.setup_pin_stage == 2),
-                    pin_status,
-                );
-
-                // 6-digit PIN indicator pill box
-                let pin_w = if compact { body.w } else { body.w * 56 / 100 };
-                let pin_box = Rect {
-                    x: body.x,
-                    y: body.y + 88,
-                    w: pin_w,
-                    h: 42,
-                };
-                draw_card(
-                    f,
-                    pin_box,
-                    12,
-                    if self.setup_pin_mismatch {
-                        0x2F131DE8
-                    } else if self.pin_configured && self.setup_pin_stage == 2 {
-                        0x0D2C28E8
-                    } else {
-                        0x0A1224F0
-                    },
-                    0,
-                );
-                let dot_d = 12u32;
-                let dot_gap = 14u32;
-                let dots_w = 6 * dot_d + 5 * dot_gap;
-                let dx0 = pin_box.x + pin_box.w.saturating_sub(dots_w) / 2;
-                let filled_n = if self.setup_pin_stage == 2 {
-                    6
-                } else {
-                    self.setup_pin_buf_len
-                };
-                for i in 0..6usize {
-                    let filled = i < filled_n;
-                    f.push_cmd(LoomGfxCmd {
-                        op: GFX_OP_CIRCLE,
-                        x: dx0 + (i as u32) * (dot_d + dot_gap),
-                        y: pin_box.y + 15,
-                        w: dot_d,
-                        h: dot_d,
-                        radius: if filled { 0 } else { 2 },
-                        color0: if self.setup_pin_stage == 2 {
-                            0x34D399FF
-                        } else if filled {
-                            0x38BDF8FF
-                        } else {
-                            0x64748BFF
-                        },
-                        color1: 0,
-                    });
-                }
-
-                // Compact 3x4 PIN setup keypad (`1..9`, `Clr`, `0`, `Del`)
-                let kp_labels = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "Clr", "0", "Del"];
-                let kw = (pin_w.saturating_sub(16)) / 3;
-                let kh = 34u32;
-                for (i, &lbl) in kp_labels.iter().enumerate() {
-                    let r = (i / 3) as u32;
-                    let c = (i % 3) as u32;
-                    let kr = Rect {
-                        x: body.x + c * (kw + 8),
-                        y: body.y + 140 + r * (kh + 6),
-                        w: kw,
-                        h: kh,
-                    };
-                    draw_pill(
-                        f,
-                        kr,
-                        10,
-                        if i == 9 || i == 11 { 0x162238D8 } else { 0x1B2B48E8 },
-                        0xF8FAFCFF,
-                        if i == 9 || i == 11 { 12 } else { 14 },
-                        true,
-                        lbl,
-                    );
-                }
-
-                // Right column (or compact lower strip): Optical Fingerprint Enrollment card
-                if !compact {
-                    let fp_card = Rect {
-                        x: body.x + pin_w + 16,
-                        y: body.y + 88,
-                        w: body.w.saturating_sub(pin_w + 16),
-                        h: 206,
-                    };
-                    draw_card(f, fp_card, 16, 0x101B32E0, 0);
-                    f.push_text_centered(
-                        Rect {
-                            x: fp_card.x,
-                            y: fp_card.y + 12,
-                            w: fp_card.w,
-                            h: 20,
-                        },
-                        0xCBD5E1FF,
-                        12,
-                        true,
-                        "Optical Fingerprint",
-                    );
-                    let fp_r = Rect {
-                        x: fp_card.x + fp_card.w.saturating_sub(80) / 2,
-                        y: fp_card.y + 42,
-                        w: 80,
-                        h: 80,
-                    };
-                    f.push_cmd(LoomGfxCmd {
-                        op: GFX_OP_CIRCLE,
-                        x: fp_r.x,
-                        y: fp_r.y,
-                        w: 80,
-                        h: 80,
-                        radius: 0,
-                        color0: 0x1E1B4BE0,
-                        color1: 0x0F172AE0,
-                    });
-                    f.push_cmd(LoomGfxCmd {
-                        op: GFX_OP_ICON,
-                        x: fp_r.x + 14,
-                        y: fp_r.y + 14,
-                        w: 52,
-                        h: 52,
-                        radius: ICON_FINGERPRINT,
-                        color0: 0xA78BFAFF,
-                        color1: 0x38BDF8FF,
-                    });
-                    draw_progress_bar(
-                        f,
-                        fp_card.x + 16,
-                        fp_card.y + 138,
-                        fp_card.w.saturating_sub(32),
-                        8,
-                        self.fp_progress as u32,
-                        0xA78BFAFF,
-                        0x38BDF8FF,
-                    );
-                    f.push_text_centered(
-                        Rect {
-                            x: fp_card.x,
-                            y: fp_card.y + 158,
-                            w: fp_card.w,
-                            h: 20,
-                        },
-                        if self.fp_progress >= 100 { 0x34D399FF } else { 0x94A3B8FF },
-                        12,
-                        self.fp_progress >= 100,
-                        if self.fp_progress >= 100 {
-                            "Fingerprint Ready"
-                        } else {
-                            "Tap sensor to enroll"
-                        },
-                    );
-                }
-            }
+            3 => self.draw_setup_step3_security(f, body, compact),
             _ => {
                 f.push_text(body.x, body.y + 42, 0x34D399FF, 22, true, "All Set & Ready!");
                 let card = Rect {
                     x: body.x,
                     y: body.y + 82,
                     w: body.w,
-                    h: 214,
+                    h: 244,
                 };
                 draw_card(f, card, 14, 0x111C32E0, 0);
                 let val_x = card.x + if compact { 112 } else { 140 };
@@ -478,6 +302,21 @@ impl DinoShell {
                         "4-Class FBE + Fingerprint"
                     },
                 );
+                f.push_text(card.x + 16, card.y + 208, 0x94A3B8FF, 12, false, "Remote SSH");
+                f.push_text(
+                    val_x,
+                    card.y + 207,
+                    if self.ssh_enabled { 0x34D399FF } else { 0x94A3B8FF },
+                    14,
+                    true,
+                    if !self.ssh_enabled {
+                        "Disabled (Local Only)"
+                    } else if self.ssh_password_auth {
+                        "Enabled (Password + Keys)"
+                    } else {
+                        "Enabled (Keys-Only)"
+                    },
+                );
             }
         }
 
@@ -513,209 +352,5 @@ impl DinoShell {
                 "Finish Setup"
             },
         );
-    }
-
-    pub(crate) fn handle_setup_click(&mut self, body: Rect, x: u32, y: u32) -> ShellAction<'_> {
-        let foot_y = body.y + body.h.saturating_sub(44);
-        let back_r = Rect {
-            x: body.x,
-            y: foot_y,
-            w: 96,
-            h: 36,
-        };
-        let next_r = Rect {
-            x: body.x + body.w.saturating_sub(148),
-            y: foot_y,
-            w: 148,
-            h: 36,
-        };
-        if self.setup_step > 0 && contains(back_r, x, y) {
-            self.setup_step -= 1;
-            return ShellAction::Redraw;
-        }
-        if contains(next_r, x, y) {
-            if self.setup_step < 4 {
-                self.setup_step += 1;
-                if self.setup_step >= 2 && self.osk_visible {
-                    self.set_osk_visible(false, false);
-                }
-                return ShellAction::Redraw;
-            }
-            if self.osk_visible {
-                self.set_osk_visible(false, false);
-            }
-            self.oobe_fullscreen = false;
-            if self.mode == ShellMode::Phone {
-                self.phone_app = None;
-            } else {
-                for i in 0..self.win_count {
-                    if self.windows[i].app == ShellApp::Setup {
-                        self.windows[i].open = false;
-                    }
-                }
-            }
-            self.dirty_layers |= DIRTY_TOPBAR | DIRTY_DOCK;
-            return ShellAction::CompleteSetup;
-        }
-
-        match self.setup_step {
-            0 => {
-                // Country / Region pills
-                let cw = (body.w.saturating_sub(16)) / 3;
-                for i in 0..3 {
-                    let cr = Rect {
-                        x: body.x + (i as u32) * (cw + 8),
-                        y: body.y + 110,
-                        w: cw,
-                        h: 32,
-                    };
-                    if contains(cr, x, y) {
-                        self.setup_country_idx = i;
-                        return ShellAction::Redraw;
-                    }
-                }
-                // Language buttons
-                let lang_en = Rect {
-                    x: body.x,
-                    y: body.y + 172,
-                    w: (body.w.saturating_sub(10)) / 2,
-                    h: 36,
-                };
-                let lang_es = Rect {
-                    x: body.x + (body.w + 10) / 2,
-                    y: body.y + 172,
-                    w: (body.w.saturating_sub(10)) / 2,
-                    h: 36,
-                };
-                if contains(lang_en, x, y) {
-                    self.language = PhoneLanguage::English;
-                    return ShellAction::Redraw;
-                } else if contains(lang_es, x, y) {
-                    self.language = PhoneLanguage::Espanol;
-                    return ShellAction::Redraw;
-                }
-                // Name input box
-                let name_box = Rect {
-                    x: body.x,
-                    y: body.y + 238,
-                    w: body.w,
-                    h: 36,
-                };
-                if contains(name_box, x, y) {
-                    self.request_osk_for_text_input();
-                    return ShellAction::Redraw;
-                }
-                // Presets
-                let presets = ["Geramy's Edge 70", "DinoForge Pro", "La Paz Mobile"];
-                let pw = (body.w.saturating_sub(16)) / 3;
-                for (i, &name) in presets.iter().enumerate() {
-                    let pr = Rect {
-                        x: body.x + (i as u32) * (pw + 8),
-                        y: body.y + 282,
-                        w: pw,
-                        h: 30,
-                    };
-                    if contains(pr, x, y) {
-                        self.set_device_name(name);
-                        return ShellAction::Redraw;
-                    }
-                }
-            }
-            1 => {
-                for i in 0..SETUP_WIFIS.len() {
-                    let row = Rect {
-                        x: body.x,
-                        y: body.y + 78 + (i as u32) * 52,
-                        w: body.w,
-                        h: 44,
-                    };
-                    if contains(row, x, y) {
-                        self.setup_wifi_idx = i;
-                        self.wifi_on = true;
-                        return ShellAction::Redraw;
-                    }
-                }
-                let pass_r = Rect {
-                    x: body.x,
-                    y: body.y + 246,
-                    w: body.w,
-                    h: 38,
-                };
-                if contains(pass_r, x, y) {
-                    self.request_osk_for_text_input();
-                }
-            }
-            2 => {
-                for i in 0..3u32 {
-                    let row = Rect {
-                        x: body.x,
-                        y: body.y + 84 + i * 58,
-                        w: body.w,
-                        h: 48,
-                    };
-                    if contains(row, x, y) {
-                        match i {
-                            0 => self.setup_esim = !self.setup_esim,
-                            1 => self.nearby_enabled = !self.nearby_enabled,
-                            2 => {
-                                self.nfc_enabled = !self.nfc_enabled;
-                                self.nfc_tap_armed = self.nfc_enabled;
-                            }
-                            _ => {}
-                        }
-                        return ShellAction::Redraw;
-                    }
-                }
-            }
-            3 => {
-                let compact = body.w < 420;
-                let pin_w = if compact { body.w } else { body.w * 56 / 100 };
-                let kw = (pin_w.saturating_sub(16)) / 3;
-                let kh = 34u32;
-                let keys: [u8; 12] = [
-                    b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'C', b'0', 0x08,
-                ];
-                for (i, &ch) in keys.iter().enumerate() {
-                    let r = (i / 3) as u32;
-                    let c = (i % 3) as u32;
-                    let kr = Rect {
-                        x: body.x + c * (kw + 8),
-                        y: body.y + 140 + r * (kh + 6),
-                        w: kw,
-                        h: kh,
-                    };
-                    if contains(kr, x, y) {
-                        if ch == b'C' {
-                            self.setup_pin_stage = 0;
-                            self.setup_pin_buf_len = 0;
-                            self.setup_pin_mismatch = false;
-                            return ShellAction::Redraw;
-                        }
-                        if ch == 0x08 {
-                            return self.handle_setup_pin_backspace();
-                        }
-                        return self.handle_setup_pin_digit(ch);
-                    }
-                }
-                if !compact {
-                    let fp_card = Rect {
-                        x: body.x + pin_w + 16,
-                        y: body.y + 88,
-                        w: body.w.saturating_sub(pin_w + 16),
-                        h: 206,
-                    };
-                    if contains(fp_card, x, y) {
-                        self.fp_progress = if self.fp_progress >= 100 {
-                            25
-                        } else {
-                            (self.fp_progress + 25).min(100)
-                        };
-                        return ShellAction::Redraw;
-                    }
-                }
-            }
-            _ => {}
-        }
-        ShellAction::Redraw
     }
 }

@@ -1,0 +1,216 @@
+--- a/pathnames.h
++++ b/pathnames.h
+@@ -62,7 +62,11 @@
+  * The directory in user's home directory in which the files reside. The
+  * directory should be world-readable (though not all files are).
+  */
++#ifdef __dinoforge__
++#define _PATH_SSH_USER_DIR		"vault/.ssh"
++#else
+ #define _PATH_SSH_USER_DIR		".ssh"
++#endif
+ 
+ /*
+  * Per-user file containing host keys of known hosts.  This file need not be
+--- a/includes.h
++++ b/includes.h
+@@ -175,4 +175,10 @@
+ 
+ #include "entropy.h"
+ 
++#ifdef __dinoforge__
++#include <pwd.h>
++struct passwd *dinoforge_getpwuid(uid_t uid);
++#define getpwuid dinoforge_getpwuid
++#endif
++
+ #endif /* INCLUDES_H */
+--- a/misc.c
++++ b/misc.c
+@@ -76,6 +76,45 @@
+ #include "sshbuf.h"
+ #include "ssherr.h"
+ #include "platform.h"
++
++#ifdef __dinoforge__
++#undef getpwuid
++struct passwd *
++dinoforge_getpwuid(uid_t uid)
++{
++	static struct passwd pw_fallback;
++	static char user_buf[64];
++	static char home_buf[256];
++	static char shell_buf[64];
++	static char empty_buf[1] = "";
++	struct passwd *real_pw = getpwuid(uid);
++	const char *u, *h, *s;
++
++	if (real_pw != NULL)
++		return real_pw;
++	u = getenv("USER");
++	if (u == NULL || *u == '\0')
++		u = "admin";
++	h = getenv("HOME");
++	if (h == NULL || *h == '\0')
++		h = "/users/admin";
++	s = getenv("SHELL");
++	if (s == NULL || *s == '\0')
++		s = "/init";
++	strlcpy(user_buf, u, sizeof(user_buf));
++	strlcpy(home_buf, h, sizeof(home_buf));
++	strlcpy(shell_buf, s, sizeof(shell_buf));
++	pw_fallback.pw_name = user_buf;
++	pw_fallback.pw_passwd = empty_buf;
++	pw_fallback.pw_uid = uid;
++	pw_fallback.pw_gid = getgid();
++	pw_fallback.pw_gecos = user_buf;
++	pw_fallback.pw_dir = home_buf;
++	pw_fallback.pw_shell = shell_buf;
++	return &pw_fallback;
++}
++#define getpwuid dinoforge_getpwuid
++#endif
+ 
+ /* remove newline at end of string */
+ char *
+@@ -1199,6 +1238,9 @@
+ tilde_expand(const char *filename, uid_t uid, char **retp)
+ {
+ 	char *ocopy = NULL, *copy, *s = NULL;
++#ifdef __dinoforge__
++	char *vault_ssh_path = NULL;
++#endif
+ 	const char *path = NULL, *user = NULL;
+ 	struct passwd *pw;
+ 	size_t len;
+@@ -1231,6 +1273,17 @@
+ 		}
+ 		/* else					~user */
+ 	}
++#ifdef __dinoforge__
++	/* Route ~/.ssh and ~/.ssh/* into ~/vault/.ssh (Class-A FBE vault). */
++	if (user == NULL && path != NULL) {
++		if (strcmp(path, ".ssh") == 0) {
++			path = "vault/.ssh";
++		} else if (strncmp(path, ".ssh/", 5) == 0) {
++			xasprintf(&vault_ssh_path, "vault/%s", path);
++			path = vault_ssh_path;
++		}
++	}
++#endif
+ 	if (user != NULL) {
+ 		if ((pw = getpwnam(user)) == NULL) {
+ 			error_f("No such user %s", user);
+@@ -1258,6 +1311,9 @@
+ 	*retp = s;
+ 	s = NULL;
+  out:
++#ifdef __dinoforge__
++	free(vault_ssh_path);
++#endif
+ 	free(s);
+ 	free(ocopy);
+ 	return ret;
+--- a/hostfile.c
++++ b/hostfile.c
+@@ -493,6 +493,17 @@
+ #ifdef WITH_SELINUX
+ 		ssh_selinux_setfscreatecon(dotsshdir);
+ #endif
++#ifdef __dinoforge__
++		{
++			char *parent = xstrdup(dotsshdir);
++			char *pslash = strrchr(parent, '/');
++			if (pslash != NULL && pslash != parent) {
++				*pslash = '\0';
++				(void)mkdir(parent, 0700);
++			}
++			free(parent);
++		}
++#endif
+ 		if (mkdir(dotsshdir, 0700) == -1)
+ 			error("Could not create directory '%.200s' (%s).",
+ 			    dotsshdir, strerror(errno));
+--- a/ssh-agent.c
++++ b/ssh-agent.c
+@@ -70,6 +70,10 @@
+ #include <time.h>
+ #include <string.h>
+ #include <unistd.h>
++#ifdef __dinoforge__
++#include <spawn.h>
++extern char **environ;
++#endif
+ #ifdef HAVE_UTIL_H
+ # include <util.h>
+ #endif
+@@ -2200,6 +2204,10 @@
+ 	int c_flag = 0, d_flag = 0, D_flag = 0, k_flag = 0, s_flag = 0;
+ 	int sock, ch, result, saved_errno;
+ 	char *shell, *format, *pidstr, *agentsocket = NULL;
++#ifdef __dinoforge__
++	const char *orig_prog = av[0];
++	int spawn_fd_mode = 0;
++#endif
+ #ifdef HAVE_SETRLIMIT
+ 	struct rlimit rlim;
+ #endif
+@@ -2385,12 +2393,58 @@
+ 		printf("echo Agent pid %ld;\n", (long)parent_pid);
+ 		fflush(stdout);
+ 		goto skip;
++	}
++#ifdef __dinoforge__
++	/* DinoForgeOS forbids fork(); re-exec ssh-agent -D via posix_spawn. */
++	(void)spawn_fd_mode;
++	close(sock);
++	unlink(socket_name);
++	{
++		char *spawn_av[12];
++		int si = 0;
++		struct timespec ts = { 0, 10000000L }; /* 10ms */
++		struct stat sb;
++		const char *agent_bin = (orig_prog && strchr(orig_prog, '/')) ? orig_prog : "/bin/ssh-agent";
++		spawn_av[si++] = (char *)agent_bin;
++		spawn_av[si++] = "-D";
++		spawn_av[si++] = "-a";
++		spawn_av[si++] = socket_name;
++		spawn_av[si++] = NULL;
++		if (posix_spawnp(&pid, agent_bin, NULL, NULL, spawn_av, environ) != 0) {
++			perror("posix_spawnp");
++			cleanup_exit(1);
++		}
++		for (int tries = 0; tries < 50; tries++) {
++			if (stat(socket_name, &sb) == 0)
++				break;
++			nanosleep(&ts, NULL);
++		}
++		snprintf(pidstrbuf, sizeof pidstrbuf, "%ld", (long)pid);
++		if (ac == 0) {
++			format = c_flag ? "setenv %s %s;\n" : "%s=%s; export %s;\n";
++			printf(format, SSH_AUTHSOCKET_ENV_NAME, socket_name,
++			    SSH_AUTHSOCKET_ENV_NAME);
++			printf(format, SSH_AGENTPID_ENV_NAME, pidstrbuf,
++			    SSH_AGENTPID_ENV_NAME);
++			printf("echo Agent pid %ld;\n", (long)pid);
++			exit(0);
++		}
++		if (setenv(SSH_AUTHSOCKET_ENV_NAME, socket_name, 1) == -1 ||
++		    setenv(SSH_AGENTPID_ENV_NAME, pidstrbuf, 1) == -1) {
++			perror("setenv");
++			exit(1);
++		}
++		execvp(av[0], av);
++		perror(av[0]);
++		exit(1);
+ 	}
++#else
+ 	pid = fork();
+ 	if (pid == -1) {
+ 		perror("fork");
+ 		cleanup_exit(1);
+ 	}
++#endif
+ 	if (pid != 0) {		/* Parent - execute the given command. */
+ 		close(sock);
+ 		snprintf(pidstrbuf, sizeof pidstrbuf, "%ld", (long)pid);

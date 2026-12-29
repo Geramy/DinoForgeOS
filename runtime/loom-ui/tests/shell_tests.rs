@@ -458,3 +458,25 @@ fn physical_keyboard_suppresses_auto_osk_and_keyboard_avoidance_lifts_ui() {
     let _ = tap(&mut phone, kb_pill2.x + kb_pill2.w / 2, kb_pill2.y + kb_pill2.h / 2);
     assert!(!phone.osk_visible, "OOBE header keyboard toggle must hide OSK");
 }
+
+#[test]
+fn open_all_windows_preserves_hardware_form_factor_and_external_windows() {
+    let mut phone = DinoShell::new(412, 915);
+    assert_eq!(phone.mode, ShellMode::Phone);
+    phone.open_all_windows_cascaded();
+    assert_eq!(
+        phone.mode,
+        ShellMode::Phone,
+        "open_all_windows_cascaded must never override hardware-resolved form factor"
+    );
+
+    let mut shell = DinoShell::new_with_mode(1280, 800, ShellMode::Desktop);
+    let ext = shell
+        .open_external_window_with_content_layer("Nightly", 720, 480, runtime_abi::syscall::DeviceId(2), 14)
+        .expect("open external window");
+    shell.open_all_windows_cascaded();
+    assert_eq!(shell.win_count, MAX_SHELL_WINDOWS);
+    assert!(shell.external_windows.find(ext.window_id).is_some());
+    assert!(shell.window_ext_id.contains(&ext.window_id));
+    assert_eq!(shell.focused_external_window_id(), Some(ext.window_id));
+}

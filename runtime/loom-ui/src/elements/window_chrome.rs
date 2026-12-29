@@ -1,13 +1,80 @@
 //! Reusable frosted-glass window chrome: elevation drop shadow, hover-revealing macOS traffic
 //! lights (`×`, `−`, `+`), centered icon + titlebar, and subtle hairline divider.
 
+use crate::elements::element::UiElement;
 use crate::layout::Rect;
-use crate::shell::{ModernFrame, ShellWindow};
+use crate::shell::{LAYER_SHADOW_PAD, ModernFrame, ShellWindow};
 use runtime_abi::syscall::{
     GFX_OP_CIRCLE, GFX_OP_GLASS_PANEL, GFX_OP_ICON, GFX_OP_RECT, GFX_OP_ROUNDED_RECT,
     GFX_OP_SHADOW, ICON_CLOSE, ICON_MAXIMIZE, ICON_MINIMIZE, LoomGfxCmd,
 };
-use runtime_loom_gfx::measure_text;
+use runtime_loom_gfx::{DirtyRect, measure_text};
+
+/// Liquid Glass window chrome component implementing `UiElement`.
+#[derive(Debug, Clone, Copy)]
+pub struct WindowChrome<'a> {
+    pub win: &'a ShellWindow,
+    pub focused: bool,
+    pub glass_blur: bool,
+    pub tl_hover: bool,
+}
+
+impl<'a> WindowChrome<'a> {
+    #[inline]
+    pub const fn new(
+        win: &'a ShellWindow,
+        focused: bool,
+        glass_blur: bool,
+        tl_hover: bool,
+    ) -> Self {
+        Self {
+            win,
+            focused,
+            glass_blur,
+            tl_hover,
+        }
+    }
+
+    #[inline]
+    pub const fn body_rect(&self) -> Rect {
+        window_body_rect(self.win.rect)
+    }
+}
+
+impl<'a> UiElement<'a> for WindowChrome<'a> {
+    #[inline]
+    fn measure(&self, max_w: u32, max_h: u32) -> (u32, u32) {
+        (self.win.rect.w.min(max_w), self.win.rect.h.min(max_h))
+    }
+
+    #[inline]
+    fn bounds(&self) -> Rect {
+        self.win.rect
+    }
+
+    #[inline]
+    fn dirty_rect(&self, surface_w: u32, surface_h: u32) -> DirtyRect {
+        let r = self.win.rect;
+        DirtyRect::new(
+            r.x.saturating_sub(LAYER_SHADOW_PAD),
+            r.y.saturating_sub(LAYER_SHADOW_PAD),
+            r.w.saturating_add(LAYER_SHADOW_PAD * 2),
+            r.h.saturating_add(LAYER_SHADOW_PAD * 2),
+        )
+        .clamp_to(surface_w, surface_h)
+    }
+
+    #[inline]
+    fn draw(&self, frame: &mut ModernFrame<'a>) {
+        let _ = draw_window_chrome(
+            frame,
+            self.win,
+            self.focused,
+            self.glass_blur,
+            self.tl_hover,
+        );
+    }
+}
 
 #[inline]
 pub const fn traffic_group_rect(r: Rect) -> Rect {

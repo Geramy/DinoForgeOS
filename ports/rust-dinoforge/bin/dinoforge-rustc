@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PORT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+REPO_ROOT="$(cd "${PORT_ROOT}/../.." && pwd)"
+DINO_SYSROOT="${DINOFORGE_RUST_SYSROOT:-${REPO_ROOT}/target/rust-dinoforge-sysroot}"
+SCHED_WORK="${DINOFORGE_SCHED_OUT_DIR:-${REPO_ROOT}/target/36u5-work}"
+
+if [[ -z "${DINOFORGE_REAL_RUSTC:-}" ]]; then
+    if command -v rustup >/dev/null 2>&1; then
+        REAL_RUSTC="$(rustup which rustc)"
+    else
+        REAL_RUSTC="$(command -v rustc)"
+    fi
+else
+    REAL_RUSTC="${DINOFORGE_REAL_RUSTC}"
+fi
+
+has_sysroot=0
+has_llvm_plugins=0
+enable_sched="${DINOFORGE_SCHED_HINTS:-0}"
+is_compiler_builtins=0
+is_dinoforge_target=0
+expect_crate_name=0
+expect_target=0
+pass_args=()
+
+for arg in "$@"; do
+    if [[ ${expect_crate_name} -eq 1 ]]; then
+        expect_crate_name=0
+        if [[ "${arg}" == "compiler_builtins" ]]; then
+            is_compiler_builtins=1
+        fi
+        pass_args+=("${arg}")
+        continue
+    fi
+    if [[ ${expect_target} -eq 1 ]]; then
+        expect_target=0
+        if [[ "${arg}" == *dinoforge* ]]; then
+            is_dinoforge_target=1
+        fi
+        pass_args+=("${arg}")
+        continue
+    fi
+    case "${arg}" in
+        --dinoforge-sched-hints|-fdinoforge-sched-hints)
+            enable_sched=1
+            ;;
+        --no-dinoforge-sched-hints|-fno-dinoforge-sched-hints)
+            enable_sched=0
+            ;;
+        --sysroot|--sysroot=*)
+            has_sysroot=1
+            pass_args+=("${arg}")
+            ;;
+        llvm-plugins=*)
+            has_llvm_plugins=1
+            pass_args+=("${arg}")
+            ;;
+        --crate-name)
+            expect_crate_name=1
+            pass_args+=("${arg}")
+            ;;
+        --crate-name=compiler_builtins)
+            is_compiler_builtins=1
+            pass_args+=("${arg}")
+            ;;
+        --target)
+            expect_target=1
+            pass_args+=("${arg}")
+            ;;
+        --target=*dinoforge*)
+            is_dinoforge_target=1
+            pass_args+=("${arg}")
+            ;;
+        *)
+            pass_args+=("${arg}")
+            ;;
+    esac
+done
+
+prefix_args=()
+if [[ ${has_sysroot} -eq 0 ]]; then
+    prefix_args+=(--sysroot "${DINO_SYSROOT}")
+fi
+
+if [[ "${enable_sched}" == "1" && ${is_compiler_builtins} -eq 0 && ${has_llvm_plugins} -eq 0 ]]; then
+    PLUGIN_PATH="${DINOFORGE_SCHED_PLUGIN:-${SCHED_WORK}/plugins/libDinoForgeSchedHints-llvm23.dylib}"
+    if [[ ! -f "${PLUGIN_PATH}" ]]; then
+        "${REPO_ROOT}/ports/llvm-clang/scripts/build-sched-hints-tools.sh" --out-dir "${SCHED_WORK}" >&2
+    fi
+    if [[ -f "${PLUGIN_PATH}" ]]; then
+        if [[ ${is_dinoforge_target} -eq 1 ]]; then
+            export DINOFORGE_SCHED_SYSCALL="${DINOFORGE_SCHED_SYSCALL:-1}"
+        fi
+        export DINOFORGE_SCHED_HINTS=1
+        prefix_args+=(-Z "llvm-plugins=${PLUGIN_PATH}")
+    fi
+fi
+
+exec "${REAL_RUSTC}" "${prefix_args[@]}" "${pass_args[@]}"

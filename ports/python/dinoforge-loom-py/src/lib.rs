@@ -9,6 +9,53 @@
 
 extern crate alloc;
 
+#[cfg(all(not(feature = "std"), feature = "libc-runtime"))]
+mod libc_rt {
+    use core::alloc::{GlobalAlloc, Layout};
+    use core::ffi::c_void;
+    use core::panic::PanicInfo;
+    use core::ptr;
+
+    unsafe extern "C" {
+        fn abort() -> !;
+        fn free(ptr: *mut c_void);
+        fn malloc(size: usize) -> *mut c_void;
+        fn posix_memalign(memptr: *mut *mut c_void, alignment: usize, size: usize) -> i32;
+    }
+
+    struct LibcAllocator;
+
+    unsafe impl GlobalAlloc for LibcAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let size = layout.size().max(1);
+            let align = layout.align();
+            if align <= core::mem::size_of::<usize>() * 2 {
+                // SAFETY: `size >= 1`; musl/glibc malloc guarantees 2*sizeof(usize) alignment.
+                return unsafe { malloc(size) }.cast::<u8>();
+            }
+            let mut out: *mut c_void = ptr::null_mut();
+            let align_pow2 = align.max(core::mem::size_of::<*mut c_void>());
+            // SAFETY: `out` is valid stack storage and `align_pow2` is a power-of-two >= sizeof(void*).
+            let rc = unsafe { posix_memalign(&raw mut out, align_pow2, size) };
+            if rc == 0 { out.cast::<u8>() } else { ptr::null_mut() }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, _layout: Layout) {
+            // SAFETY: `ptr` was returned by `malloc` or `posix_memalign`.
+            unsafe { free(ptr.cast::<c_void>()) };
+        }
+    }
+
+    #[global_allocator]
+    static GLOBAL: LibcAllocator = LibcAllocator;
+
+    #[panic_handler]
+    fn panic(_info: &PanicInfo) -> ! {
+        // SAFETY: Aborts cleanly on unrecoverable `#![no_std]` panic without pulling in `std` TLS.
+        unsafe { abort() }
+    }
+}
+
 pub mod ffi;
 pub mod runtime;
 pub mod tensor;

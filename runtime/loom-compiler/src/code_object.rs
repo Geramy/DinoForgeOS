@@ -15,6 +15,22 @@ pub const LOOM_OP_VEC_ADD_U32: u32 = 1;
 pub const LOOM_OP_FILL_RGBA: u32 = 2;
 pub const LOOM_OP_SAXPY_F32: u32 = 3;
 
+/// Canonical WebRender-on-Loom shader operation IDs (`0x100..=0x10D`).
+pub const LOOM_OP_WR_BRUSH_SOLID: u32 = 0x0100;
+pub const LOOM_OP_WR_BRUSH_IMAGE: u32 = 0x0101;
+pub const LOOM_OP_WR_BRUSH_LINEAR_GRADIENT: u32 = 0x0102;
+pub const LOOM_OP_WR_BRUSH_BLEND: u32 = 0x0103;
+pub const LOOM_OP_WR_BRUSH_MIX_BLEND: u32 = 0x0104;
+pub const LOOM_OP_WR_BRUSH_OPACITY: u32 = 0x0105;
+pub const LOOM_OP_WR_CS_BLUR: u32 = 0x0106;
+pub const LOOM_OP_WR_CS_CLIP_RECTANGLE: u32 = 0x0107;
+pub const LOOM_OP_WR_CS_CLIP_BOX_SHADOW: u32 = 0x0108;
+pub const LOOM_OP_WR_CS_SCALE: u32 = 0x0109;
+pub const LOOM_OP_WR_PS_TEXT_RUN: u32 = 0x010A;
+pub const LOOM_OP_WR_PS_QUAD: u32 = 0x010B;
+pub const LOOM_OP_WR_COMPOSITE: u32 = 0x010C;
+pub const LOOM_OP_WR_COMPOSITE_TILE: u32 = 0x010D;
+
 /// Payload encoding flags stored in `LoomCodeObjectHeader::flags`.
 pub const LOOM_FLAG_PAYLOAD_ISA: u16 = 0x0001;
 pub const LOOM_FLAG_PAYLOAD_HSACO: u16 = 0x0002;

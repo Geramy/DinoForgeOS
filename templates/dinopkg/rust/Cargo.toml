@@ -1,0 +1,11 @@
+[package]
+name = "dinoforge-rust-app"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace]
+
+[[bin]]
+name = "dinoforge-rust-app"
+path = "src/main.rs"

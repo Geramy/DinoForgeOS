@@ -66,6 +66,7 @@ done
 echo "==> Installing Modules/Platform/DinoForge.cmake and Modules/DinoForgeLoom.cmake"
 mkdir -p "${CMAKE_DIR}/Modules/Platform"
 cp "${MODULES_DIR}/Platform/DinoForge.cmake" "${CMAKE_DIR}/Modules/Platform/DinoForge.cmake"
+cp "${MODULES_DIR}/Platform/DinoForgeOS.cmake" "${CMAKE_DIR}/Modules/Platform/DinoForgeOS.cmake"
 cp "${MODULES_DIR}/DinoForgeLoom.cmake" "${CMAKE_DIR}/Modules/DinoForgeLoom.cmake"
 
 echo "==> Installing DinoForgeOS zero-fork libuv backend into Utilities/cmlibuv/"

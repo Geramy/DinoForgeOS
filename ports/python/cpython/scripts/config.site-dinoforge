@@ -1,0 +1,27 @@
+# Autoconf cross-compilation cache for DinoForgeOS (musl + ld-dino.so)
+ac_cv_file__dev_ptmx=yes
+ac_cv_file__dev_ptc=no
+ac_cv_buggy_getaddrinfo=no
+ac_cv_aligned_required=no
+ac_cv_little_endian_double=yes
+ac_cv_func_getaddrinfo=yes
+ac_cv_working_tzset=yes
+ac_cv_have_long_long_format=yes
+ac_cv_pthread_is_default=yes
+ac_cv_cxx_thread=yes
+ac_cv_pthread=yes
+ac_cv_func_posix_spawn=yes
+ac_cv_func_posix_spawnp=yes
+ac_cv_func_epoll_create=yes
+ac_cv_func_epoll_create1=yes
+ac_cv_func_dlopen=yes
+ac_cv_func_getrandom=yes
+ac_cv_func_getentropy=yes
+ac_cv_func_socketpair=yes
+ac_cv_func_fork=no
+ac_cv_func_vfork=no
+ac_cv_func_forkpty=no
+ac_cv_lib_util_forkpty=no
+ac_cv_lib_bsd_forkpty=no
+ac_cv_func_posix_spawn_file_actions_addclosefrom_np=no
+py_cv_module__posixsubprocess=n/a

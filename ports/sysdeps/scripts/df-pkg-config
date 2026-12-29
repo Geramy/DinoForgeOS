@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+SYSROOT="${DINOFORGE_SYSROOT:?DINOFORGE_SYSROOT must be set}"
+DEPS_OUT="${DINOFORGE_DEPS_OUT:-}"
+PKG_PATH="${SYSROOT}/lib/pkgconfig"
+if [[ -n "${DEPS_OUT}" && -d "${DEPS_OUT}/lib/pkgconfig" ]]; then
+    PKG_PATH="${DEPS_OUT}/lib/pkgconfig:${PKG_PATH}"
+fi
+export PKG_CONFIG_LIBDIR="${PKG_PATH}"
+export PKG_CONFIG_PATH=""
+exec pkg-config "$@"

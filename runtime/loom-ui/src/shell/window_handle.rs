@@ -12,99 +12,12 @@ use runtime_abi::syscall::{
     WindowHandleAbi, WindowPresentMsg,
 };
 
-/// Maximum simultaneous external client windows hosted by `DinoShell`.
-pub const MAX_EXTERNAL_WINDOWS: usize = 8;
-
-/// Fixed per-window input/lifecycle event ring buffer capacity.
-pub const EXTERNAL_EVENT_QUEUE_CAP: usize = 32;
-
-/// Maximum UTF-8 byte length stored for an external window title.
-pub const EXTERNAL_TITLE_MAX: usize = 48;
-
-/// Per-window retained surface & event queue slot managed by [`ExternalWindowHost`].
-#[derive(Debug, Clone, Copy)]
-pub struct ExternalWindowSlot {
-    pub active: bool,
-    pub closing: bool,
-    pub handle: WindowHandleAbi,
-    pub title: [u8; EXTERNAL_TITLE_MAX],
-    pub title_len: usize,
-    pub events: [WindowEventMsg; EXTERNAL_EVENT_QUEUE_CAP],
-    pub ev_head: usize,
-    pub ev_tail: usize,
-    pub ev_count: usize,
-    pub dropped_events: u32,
-    pub last_damage: Option<(u32, u32, u32, u32)>,
-    pub frame_count: u64,
-    pub last_frame_seq: u32,
-    pub last_loom_gpu_submitted: bool,
-    pub dirty: bool,
-}
-
-impl ExternalWindowSlot {
-    pub const fn empty() -> Self {
-        Self {
-            active: false,
-            closing: false,
-            handle: WindowHandleAbi {
-                window_id: 0,
-                layer_id: 0,
-                surface_vmo: CapId(0),
-                event_channel: CapId(0),
-                present_channel: CapId(0),
-                gpu_device_id: DeviceId::INVALID,
-                width: 0,
-                height: 0,
-                stride_pixels: 0,
-                scale_milli: 1000,
-                flags: 0,
-                form_factor: 0,
-            },
-            title: [0; EXTERNAL_TITLE_MAX],
-            title_len: 0,
-            events: [WindowEventMsg::empty(); EXTERNAL_EVENT_QUEUE_CAP],
-            ev_head: 0,
-            ev_tail: 0,
-            ev_count: 0,
-            dropped_events: 0,
-            last_damage: None,
-            frame_count: 0,
-            last_frame_seq: 0,
-            last_loom_gpu_submitted: false,
-            dirty: false,
-        }
-    }
-
-    pub fn title_str(&self) -> &str {
-        core::str::from_utf8(&self.title[..self.title_len]).unwrap_or("")
-    }
-
-    #[inline]
-    pub const fn pending_events(&self) -> usize {
-        self.ev_count
-    }
-
-    pub fn push_event(&mut self, ev: WindowEventMsg) -> bool {
-        if self.ev_count >= EXTERNAL_EVENT_QUEUE_CAP {
-            self.dropped_events = self.dropped_events.saturating_add(1);
-            return false;
-        }
-        self.events[self.ev_tail] = ev;
-        self.ev_tail = (self.ev_tail + 1) % EXTERNAL_EVENT_QUEUE_CAP;
-        self.ev_count += 1;
-        true
-    }
-
-    pub fn pop_event(&mut self) -> Option<WindowEventMsg> {
-        if self.ev_count == 0 {
-            return None;
-        }
-        let ev = self.events[self.ev_head];
-        self.ev_head = (self.ev_head + 1) % EXTERNAL_EVENT_QUEUE_CAP;
-        self.ev_count -= 1;
-        Some(ev)
-    }
-}
+pub use crate::shell::window_handle_chrome::draw_external_window_chrome;
+pub use crate::shell::window_handle_types::{
+    COMPOSITOR_PROTO_MAGIC, COMPOSITOR_SOCKET_PATH, EXTERNAL_EVENT_QUEUE_CAP, EXTERNAL_TITLE_MAX,
+    ExternalWindowSlot, MAX_EXTERNAL_WINDOWS, WIN_REQ_CLOSE, WIN_REQ_CREATE, WIN_REQ_RESIZE,
+    WIN_REQ_SET_TITLE, WindowCreateReq,
+};
 
 /// Fixed-size `#![no_std]` host table managing up to 8 external client window handles.
 pub struct ExternalWindowHost {
@@ -207,6 +120,9 @@ impl ExternalWindowHost {
         let mut slot = ExternalWindowSlot::empty();
         slot.active = true;
         slot.handle = handle;
+        slot.backing_w = width;
+        slot.backing_h = height;
+        slot.backing_stride = width;
         slot.title_len = copy_str(title, &mut slot.title);
         slot.dirty = true;
         self.slots[slot_idx] = slot;
@@ -234,7 +150,34 @@ impl ExternalWindowHost {
     pub fn find_by_layer(&self, layer_id: u32) -> Option<&ExternalWindowSlot> {
         self.slots
             .iter()
-            .find(|s| s.active && s.handle.layer_id == layer_id)
+            .find(|s| s.active && (s.handle.layer_id == layer_id || s.chrome_layer_id == layer_id))
+    }
+
+    pub fn find_by_chrome_layer(&self, chrome_layer_id: u32) -> Option<&ExternalWindowSlot> {
+        self.slots
+            .iter()
+            .find(|s| s.active && s.chrome_layer_id == chrome_layer_id)
+    }
+
+    pub fn find_by_chrome_layer_mut(&mut self, chrome_layer_id: u32) -> Option<&mut ExternalWindowSlot> {
+        self.slots
+            .iter_mut()
+            .find(|s| s.active && s.chrome_layer_id == chrome_layer_id)
+    }
+
+    /// Updates the title displayed in the Liquid Glass chrome for `window_id`.
+    pub fn set_title(&mut self, window_id: u32, title: &str) -> bool {
+        let Some(slot) = self.find_mut(window_id) else {
+            return false;
+        };
+        slot.title_len = copy_str(title, &mut slot.title);
+        let chrome_lid = if slot.chrome_layer_id != 0 {
+            slot.chrome_layer_id
+        } else {
+            slot.handle.layer_id
+        };
+        self.dirty_layer_mask |= layer_dirty_bit(chrome_lid);
+        true
     }
 
     /// Routes an input, Swype, resize, OSK-height, or close event into the window's ring buffer.
@@ -291,13 +234,21 @@ impl ExternalWindowHost {
             return false;
         };
 
-        let w = slot.handle.width;
-        let h = slot.handle.height;
+        let max_w = if slot.backing_w > 0 {
+            slot.backing_w.min(slot.handle.width)
+        } else {
+            slot.handle.width
+        };
+        let max_h = if slot.backing_h > 0 {
+            slot.backing_h.min(slot.handle.height)
+        } else {
+            slot.handle.height
+        };
         if present.dmg_w > 0 && present.dmg_h > 0 {
-            let rx0 = present.dmg_x.min(w);
-            let ry0 = present.dmg_y.min(h);
-            let rx1 = present.dmg_x.saturating_add(present.dmg_w).min(w);
-            let ry1 = present.dmg_y.saturating_add(present.dmg_h).min(h);
+            let rx0 = present.dmg_x.min(max_w);
+            let ry0 = present.dmg_y.min(max_h);
+            let rx1 = present.dmg_x.saturating_add(present.dmg_w).min(max_w);
+            let ry1 = present.dmg_y.saturating_add(present.dmg_h).min(max_h);
             if rx1 > rx0 && ry1 > ry0 {
                 slot.last_damage = match slot.last_damage {
                     None => Some((rx0, ry0, rx1 - rx0, ry1 - ry0)),
@@ -335,6 +286,7 @@ impl ExternalWindowHost {
         slot.handle.stride_pixels = new_w;
         slot.dirty = true;
         let lid = slot.handle.layer_id;
+        let chrome_lid = slot.chrome_layer_id;
         let _ = slot.push_event(WindowEventMsg {
             kind: WIN_EV_RESIZE,
             window_id,
@@ -345,7 +297,41 @@ impl ExternalWindowHost {
             timestamp_ns: 0,
         });
         self.dirty_layer_mask |= layer_dirty_bit(lid);
+        if chrome_lid != 0 {
+            self.dirty_layer_mask |= layer_dirty_bit(chrome_lid);
+        }
         true
+    }
+
+    /// Records a reallocated `surface_vmo` and recreated kernel `GfxLayerSlot` after resize/maximize.
+    pub fn update_window_backing(
+        &mut self,
+        window_id: u32,
+        layer_id: u32,
+        surface_vmo: CapId,
+        width: u32,
+        height: u32,
+    ) -> bool {
+        let Some(slot) = self.find_mut(window_id) else {
+            return false;
+        };
+        if width == 0 || height == 0 || layer_id == 0 || layer_id > MAX_TOTAL_LAYERS {
+            return false;
+        }
+        slot.handle.layer_id = layer_id;
+        slot.handle.surface_vmo = surface_vmo;
+        slot.backing_w = width;
+        slot.backing_h = height;
+        slot.backing_stride = width;
+        slot.dirty = true;
+        self.dirty_layer_mask |= layer_dirty_bit(layer_id);
+        true
+    }
+
+    /// Computes `(layer_id, src_stride, dst_x, dst_y, width, height)` clamped to actual backing capacity.
+    #[must_use]
+    pub fn clamped_present_blit(&self, pres: WindowPresentMsg) -> Option<(u32, u32, u32, u32, u32, u32)> {
+        self.find(pres.window_id)?.clamped_present_blit(pres)
     }
 
     /// Broadcasts OSK keyboard-avoidance height changes (`WIN_EV_OSK_HEIGHT`) to all active windows.
@@ -373,6 +359,7 @@ impl ExternalWindowHost {
             return false;
         };
         let lid = slot.handle.layer_id;
+        let chrome_lid = slot.chrome_layer_id;
         let _ = slot.push_event(WindowEventMsg {
             kind: WIN_EV_CLOSE,
             window_id,
@@ -385,7 +372,11 @@ impl ExternalWindowHost {
         slot.closing = true;
         slot.active = false;
         slot.dirty = false;
+        slot.focused = false;
         self.dirty_layer_mask |= layer_dirty_bit(lid);
+        if chrome_lid != 0 {
+            self.dirty_layer_mask |= layer_dirty_bit(chrome_lid);
+        }
         true
     }
 

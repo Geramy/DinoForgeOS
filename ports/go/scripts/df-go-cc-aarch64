@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
+SYSROOT="${ROOT_DIR}/runtime/sdk/sysroot/aarch64"
+CLANG="${DF_CLANG:-/opt/homebrew/opt/llvm/bin/clang}"
+LLD="${DF_LLD:-/opt/homebrew/bin/ld.lld}"
+
+is_compile_only=0
+has_shared=0
+for arg in "$@"; do
+  case "$arg" in
+    -c|-S|-E|-M|-MM) is_compile_only=1 ;;
+    -shared) has_shared=1 ;;
+  esac
+done
+
+args=(
+  --target=aarch64-linux-musl
+  --sysroot="${SYSROOT}"
+  -isystem "${SYSROOT}/include"
+  -D__dinoforge__
+  -fno-stack-protector
+  -Wno-unused-command-line-argument
+)
+
+if [[ "${is_compile_only}" -eq 0 ]]; then
+  args+=(
+    -fuse-ld="${LLD}"
+    -nodefaultlibs
+    --unwindlib=none
+    -L"${SYSROOT}/lib"
+    -Wl,-z,max-page-size=4096
+    -Wl,-z,common-page-size=4096
+    -Wl,--hash-style=gnu
+    -Wl,--pack-dyn-relocs=relr
+  )
+  if [[ "${has_shared}" -eq 0 ]]; then
+    args+=(-Wl,--dynamic-linker=/lib/ld-dino.so)
+  fi
+  exec "${CLANG}" "${args[@]}" "$@" -lc -l:libclang_rt.builtins.a
+fi
+
+exec "${CLANG}" "${args[@]}" "$@"

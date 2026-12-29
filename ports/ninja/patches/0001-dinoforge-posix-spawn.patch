@@ -1,0 +1,751 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 90e3418..3307222 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -81,6 +81,10 @@ target_include_directories(libninja-re2c PRIVATE src)
+ 
+ # --- Check for 'browse' mode support
+ function(check_platform_supports_browse_mode RESULT)
++	if(DINOFORGE OR CMAKE_SYSTEM_NAME STREQUAL "DinoForge")
++		set(${RESULT} "0" PARENT_SCOPE)
++		return()
++	endif()
+ 	# Make sure the inline.sh script works on this platform.
+ 	# It uses the shell commands such as 'od', which may not be available.
+ 
+diff --git a/src/build_log.cc b/src/build_log.cc
+index 792d1a3..8cf0386 100644
+--- a/src/build_log.cc
++++ b/src/build_log.cc
+@@ -208,9 +208,11 @@ bool BuildLog::OpenForWriteIfNeeded() {
+ }
+ 
+ struct LineReader {
++  static constexpr size_t kBufSize = 256 << 10;
++
+   explicit LineReader(FILE* file)
+-    : file_(file), buf_end_(buf_), line_start_(buf_), line_end_(NULL) {
+-      memset(buf_, 0, sizeof(buf_));
++    : file_(file), buf_(kBufSize, 0),
++      buf_end_(buf_.data()), line_start_(buf_.data()), line_end_(NULL) {
+   }
+ 
+   // Reads a \n-terminated line from the file passed to the constructor.
+@@ -218,13 +220,14 @@ struct LineReader {
+   // *line_end points to the \n at the end of the line. If no newline is seen
+   // in a fixed buffer size, *line_end is set to NULL. Returns false on EOF.
+   bool ReadLine(char** line_start, char** line_end) {
++    char* const base = buf_.data();
+     if (line_start_ >= buf_end_ || !line_end_) {
+       // Buffer empty, refill.
+-      size_t size_read = fread(buf_, 1, sizeof(buf_), file_);
++      size_t size_read = fread(base, 1, kBufSize, file_);
+       if (!size_read)
+         return false;
+-      line_start_ = buf_;
+-      buf_end_ = buf_ + size_read;
++      line_start_ = base;
++      buf_end_ = base + size_read;
+     } else {
+       // Advance to next line in buffer.
+       line_start_ = line_end_ + 1;
+@@ -233,13 +236,13 @@ struct LineReader {
+     line_end_ = (char*)memchr(line_start_, '\n', buf_end_ - line_start_);
+     if (!line_end_) {
+       // No newline. Move rest of data to start of buffer, fill rest.
+-      size_t already_consumed = line_start_ - buf_;
+-      size_t size_rest = (buf_end_ - buf_) - already_consumed;
+-      memmove(buf_, line_start_, size_rest);
++      size_t already_consumed = line_start_ - base;
++      size_t size_rest = (buf_end_ - base) - already_consumed;
++      memmove(base, line_start_, size_rest);
+ 
+-      size_t read = fread(buf_ + size_rest, 1, sizeof(buf_) - size_rest, file_);
+-      buf_end_ = buf_ + size_rest + read;
+-      line_start_ = buf_;
++      size_t read = fread(base + size_rest, 1, kBufSize - size_rest, file_);
++      buf_end_ = base + size_rest + read;
++      line_start_ = base;
+       line_end_ = (char*)memchr(line_start_, '\n', buf_end_ - line_start_);
+     }
+ 
+@@ -250,7 +253,7 @@ struct LineReader {
+ 
+  private:
+   FILE* file_;
+-  char buf_[256 << 10];
++  std::vector<char> buf_;
+   char* buf_end_;  // Points one past the last valid byte in |buf_|.
+ 
+   char* line_start_;
+diff --git a/src/deps_log.cc b/src/deps_log.cc
+index e32a7a9..8886674 100644
+--- a/src/deps_log.cc
++++ b/src/deps_log.cc
+@@ -151,7 +151,8 @@ void DepsLog::Close() {
+ 
+ LoadStatus DepsLog::Load(const string& path, State* state, string* err) {
+   METRIC_RECORD(".ninja_deps load");
+-  char buf[kMaxRecordSize + 1];
++  std::vector<char> buf_vec(kMaxRecordSize + 1, 0);
++  char* buf = &buf_vec[0];
+   FILE* f = fopen(path.c_str(), "rb");
+   if (!f) {
+     if (errno == ENOENT)
+@@ -162,7 +163,7 @@ LoadStatus DepsLog::Load(const string& path, State* state, string* err) {
+ 
+   bool valid_header = true;
+   int version = 0;
+-  if (!fgets(buf, sizeof(buf), f) || fread(&version, 4, 1, f) < 1)
++  if (!fgets(buf, static_cast<int>(buf_vec.size()), f) || fread(&version, 4, 1, f) < 1)
+     valid_header = false;
+   // Note: For version differences, this should migrate to the new format.
+   // But the v1 format could sometimes (rarely) end up with invalid data, so
+diff --git a/src/ninja.cc b/src/ninja.cc
+index ce1beda..c5555ef 100644
+--- a/src/ninja.cc
++++ b/src/ninja.cc
+@@ -968,9 +968,18 @@ int NinjaMain::ToolCompilationDatabase(const Options* options, int argc,
+   char* success = NULL;
+ 
+   do {
++#if defined(__dinoforge__)
++    if (cwd.empty())
++      cwd.resize(256);
++    else
++      cwd.resize(cwd.size() + 256);
++    errno = 0;
++    success = getcwd(&cwd[0], cwd.size() > 256 ? 256 : cwd.size());
++#else
+     cwd.resize(cwd.size() + 1024);
+     errno = 0;
+     success = getcwd(&cwd[0], cwd.size());
++#endif
+   } while (!success && errno == ERANGE);
+   if (!success) {
+     Error("cannot determine working directory: %s", strerror(errno));
+@@ -1634,6 +1643,11 @@ int main(int argc, char** argv) {
+     return 2;
+   }
+ #else
++#if defined(__dinoforge__)
++  if (getenv("PATH") == NULL) {
++    setenv("PATH", "/bin:/sdk/bin", 0);
++  }
++#endif
+   real_main(argc, argv);
+ #endif
+ }
+diff --git a/src/subprocess-posix.cc b/src/subprocess-posix.cc
+--- a/src/subprocess-posix.cc
++++ b/src/subprocess-posix.cc
+@@ -20,8 +20,17 @@
+ #include <fcntl.h>
+ #include <unistd.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+-
++#include <sys/wait.h>
++#include <spawn.h>
++
++#if defined(__dinoforge__)
++#include <limits.h>
++#include <pthread.h>
++#include <sys/eventfd.h>
++#include <sys/stat.h>
++#endif
+ 
+ #if defined(USE_PPOLL)
+ #include <poll.h>
+@@ -35,6 +44,507 @@
+ 
+ using namespace std;
+ 
++#if defined(__dinoforge__)
++
++namespace {
++
++pthread_mutex_t g_df_cwd_mutex = PTHREAD_MUTEX_INITIALIZER;
++
++struct DfCommandJob {
++  string command;
++  bool use_console;
++  int event_fd;
++  int status;
++  string output;
++};
++
++static bool df_is_space(char c) {
++  return c == ' ' || c == '\t' || c == '\r' || c == '\n';
++}
++
++struct DfSegment {
++  enum Op { kNone, kAnd, kOr, kSeq };
++  string text;
++  Op next_op = kNone;
++};
++
++static vector<DfSegment> df_split_segments(const string& cmd) {
++  vector<DfSegment> out;
++  string cur;
++  bool in_sq = false;
++  bool in_dq = false;
++  for (size_t i = 0; i < cmd.size(); ++i) {
++    char c = cmd[i];
++    if (c == '\\' && !in_sq && i + 1 < cmd.size()) {
++      cur.push_back(c);
++      cur.push_back(cmd[++i]);
++      continue;
++    }
++    if (c == '\'' && !in_dq) {
++      in_sq = !in_sq;
++      cur.push_back(c);
++      continue;
++    }
++    if (c == '"' && !in_sq) {
++      in_dq = !in_dq;
++      cur.push_back(c);
++      continue;
++    }
++    if (!in_sq && !in_dq) {
++      if (c == '&' && i + 1 < cmd.size() && cmd[i + 1] == '&') {
++        DfSegment seg;
++        seg.text = cur;
++        seg.next_op = DfSegment::kAnd;
++        out.push_back(seg);
++        cur.clear();
++        ++i;
++        continue;
++      }
++      if (c == '|' && i + 1 < cmd.size() && cmd[i + 1] == '|') {
++        DfSegment seg;
++        seg.text = cur;
++        seg.next_op = DfSegment::kOr;
++        out.push_back(seg);
++        cur.clear();
++        ++i;
++        continue;
++      }
++      if (c == ';') {
++        DfSegment seg;
++        seg.text = cur;
++        seg.next_op = DfSegment::kSeq;
++        out.push_back(seg);
++        cur.clear();
++        continue;
++      }
++    }
++    cur.push_back(c);
++  }
++  DfSegment seg;
++  seg.text = cur;
++  seg.next_op = DfSegment::kNone;
++  out.push_back(seg);
++  return out;
++}
++
++static vector<string> df_tokenize(const string& seg) {
++  vector<string> args;
++  string cur;
++  bool has_token = false;
++  bool in_sq = false;
++  bool in_dq = false;
++  for (size_t i = 0; i < seg.size(); ++i) {
++    char c = seg[i];
++    if (in_sq) {
++      if (c == '\'') {
++        in_sq = false;
++      } else {
++        cur.push_back(c);
++      }
++      has_token = true;
++      continue;
++    }
++    if (in_dq) {
++      if (c == '"') {
++        in_dq = false;
++      } else if (c == '\\' && i + 1 < seg.size() &&
++                 (seg[i + 1] == '"' || seg[i + 1] == '\\' || seg[i + 1] == '$')) {
++        cur.push_back(seg[++i]);
++      } else {
++        cur.push_back(c);
++      }
++      has_token = true;
++      continue;
++    }
++    if (df_is_space(c)) {
++      if (has_token) {
++        args.push_back(cur);
++        cur.clear();
++        has_token = false;
++      }
++      continue;
++    }
++    if (c == '\'') {
++      in_sq = true;
++      has_token = true;
++      continue;
++    }
++    if (c == '"') {
++      in_dq = true;
++      has_token = true;
++      continue;
++    }
++    if (c == '\\' && i + 1 < seg.size()) {
++      cur.push_back(seg[++i]);
++      has_token = true;
++      continue;
++    }
++    cur.push_back(c);
++    has_token = true;
++  }
++  if (has_token)
++    args.push_back(cur);
++  return args;
++}
++
++static bool df_resolve_exe(const string& cmd, string* out) {
++  struct stat st;
++  if (cmd.find('/') != string::npos) {
++    if (stat(cmd.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
++      *out = cmd;
++      return true;
++    }
++    return false;
++  }
++  const char* path_env = getenv("PATH");
++  if (!path_env || !*path_env)
++    path_env = "/bin:/sdk/bin:/usr/bin";
++  string paths(path_env);
++  size_t start = 0;
++  while (start <= paths.size()) {
++    size_t colon = paths.find(':', start);
++    string dir = (colon == string::npos) ? paths.substr(start)
++                                         : paths.substr(start, colon - start);
++    if (!dir.empty()) {
++      string cand = dir + "/" + cmd;
++      if (stat(cand.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
++        *out = cand;
++        return true;
++      }
++    }
++    if (colon == string::npos)
++      break;
++    start = colon + 1;
++  }
++  return false;
++}
++
++static void df_append_err(bool use_console, string* output, const char* msg) {
++  if (!use_console && output != NULL) {
++    output->append(msg);
++  } else {
++    fputs(msg, stderr);
++  }
++}
++
++static void df_ensure_fd_ge_3(int* fd) {
++  if (*fd >= 0 && *fd < 3) {
++    int moved = fcntl(*fd, F_DUPFD_CLOEXEC, 3);
++    if (moved >= 0) {
++      close(*fd);
++      *fd = moved;
++    }
++  }
++}
++
++static int df_run_single_segment(const string& seg_text,
++                                 string* cur_cwd,
++                                 bool use_console,
++                                 string* output) {
++  vector<string> tokens = df_tokenize(seg_text);
++  if (tokens.empty())
++    return 0;
++
++  vector<string> env_overrides;
++  size_t idx = 0;
++  while (idx < tokens.size()) {
++    size_t eq = tokens[idx].find('=');
++    if (eq == string::npos || eq == 0)
++      break;
++    bool valid_key = true;
++    for (size_t k = 0; k < eq; ++k) {
++      char ch = tokens[idx][k];
++      if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
++            (ch >= '0' && ch <= '9') || ch == '_')) {
++        valid_key = false;
++        break;
++      }
++    }
++    if (!valid_key)
++      break;
++    env_overrides.push_back(tokens[idx]);
++    ++idx;
++  }
++  if (idx >= tokens.size())
++    return 0;
++
++  const string& cmd = tokens[idx];
++  if (cmd == ":" || cmd == "true")
++    return 0;
++  if (cmd == "false")
++    return 1;
++  if (cmd == "cd") {
++    string target = (idx + 1 < tokens.size()) ? tokens[idx + 1] : "/";
++    pthread_mutex_lock(&g_df_cwd_mutex);
++    char saved[256];
++    bool have_saved = (getcwd(saved, sizeof(saved)) != NULL);
++    if (!cur_cwd->empty())
++      (void)chdir(cur_cwd->c_str());
++    int rc = chdir(target.c_str());
++    if (rc == 0) {
++      char next_cwd[256];
++      if (getcwd(next_cwd, sizeof(next_cwd)) != NULL)
++        *cur_cwd = next_cwd;
++    }
++    if (have_saved)
++      (void)chdir(saved);
++    pthread_mutex_unlock(&g_df_cwd_mutex);
++    return (rc == 0) ? 0 : 1;
++  }
++
++  string exe_path;
++  if (!df_resolve_exe(cmd, &exe_path)) {
++    char msg[512];
++    snprintf(msg, sizeof(msg), "ninja: command not found: %s\n", cmd.c_str());
++    df_append_err(use_console, output, msg);
++    return 127;
++  }
++
++  vector<char*> argv_ptrs;
++  for (size_t i = idx; i < tokens.size(); ++i)
++    argv_ptrs.push_back(const_cast<char*>(tokens[i].c_str()));
++  argv_ptrs.push_back(NULL);
++
++  vector<string> env_storage;
++  vector<char*> env_ptrs;
++  char* const* use_env = environ;
++  if (!env_overrides.empty()) {
++    if (environ) {
++      for (char** ep = environ; *ep != NULL; ++ep)
++        env_storage.push_back(*ep);
++    }
++    for (size_t i = 0; i < env_overrides.size(); ++i)
++      env_storage.push_back(env_overrides[i]);
++    for (size_t i = 0; i < env_storage.size(); ++i)
++      env_ptrs.push_back(const_cast<char*>(env_storage[i].c_str()));
++    env_ptrs.push_back(NULL);
++    use_env = &env_ptrs[0];
++  }
++
++  int out_pipe[2] = { -1, -1 };
++  if (!use_console) {
++    if (pipe2(out_pipe, O_CLOEXEC) != 0) {
++      char msg[512];
++      snprintf(msg, sizeof(msg), "ninja: pipe2 failed: %s\n", strerror(errno));
++      df_append_err(use_console, output, msg);
++      return 1;
++    }
++    df_ensure_fd_ge_3(&out_pipe[0]);
++    df_ensure_fd_ge_3(&out_pipe[1]);
++  }
++
++  posix_spawn_file_actions_t fa;
++  posix_spawn_file_actions_init(&fa);
++  if (!use_console) {
++    posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
++    posix_spawn_file_actions_adddup2(&fa, out_pipe[1], STDOUT_FILENO);
++    posix_spawn_file_actions_adddup2(&fa, out_pipe[1], STDERR_FILENO);
++    posix_spawn_file_actions_addclose(&fa, out_pipe[0]);
++  }
++
++  pid_t child_pid = -1;
++  pthread_mutex_lock(&g_df_cwd_mutex);
++  char saved[256];
++  bool have_saved = (getcwd(saved, sizeof(saved)) != NULL);
++  if (!cur_cwd->empty())
++    (void)chdir(cur_cwd->c_str());
++  int err = posix_spawn(&child_pid, exe_path.c_str(), &fa, NULL,
++                        &argv_ptrs[0], use_env);
++  if (have_saved)
++    (void)chdir(saved);
++  pthread_mutex_unlock(&g_df_cwd_mutex);
++
++  posix_spawn_file_actions_destroy(&fa);
++
++  if (out_pipe[1] >= 0) {
++    close(out_pipe[1]);
++    out_pipe[1] = -1;
++  }
++
++  if (err != 0) {
++    if (out_pipe[0] >= 0) {
++      close(out_pipe[0]);
++      out_pipe[0] = -1;
++    }
++    char msg[512];
++    snprintf(msg, sizeof(msg), "ninja: posix_spawn(%s) failed: %s\n",
++             exe_path.c_str(), strerror(err));
++    df_append_err(use_console, output, msg);
++    return 127;
++  }
++
++  if (out_pipe[0] >= 0) {
++    char buf[4096];
++    for (;;) {
++      ssize_t nr = read(out_pipe[0], buf, sizeof(buf));
++      if (nr > 0) {
++        if (output != NULL)
++          output->append(buf, static_cast<size_t>(nr));
++      } else if (nr == 0) {
++        break;
++      } else if (errno != EINTR) {
++        break;
++      }
++    }
++    close(out_pipe[0]);
++    out_pipe[0] = -1;
++  }
++
++  int status = 0;
++  pid_t wrc = -1;
++  do {
++    wrc = waitpid(child_pid, &status, 0);
++  } while (wrc < 0 && errno == EINTR);
++  if (wrc < 0) {
++    char msg[512];
++    snprintf(msg, sizeof(msg), "ninja: waitpid(%d) for %s failed: %s\n",
++             (int)child_pid, exe_path.c_str(), strerror(errno));
++    df_append_err(use_console, output, msg);
++    return 1;
++  }
++  if (WIFEXITED(status))
++    return WEXITSTATUS(status);
++  if (WIFSIGNALED(status)) {
++    char msg[512];
++    snprintf(msg, sizeof(msg), "ninja: %s terminated by signal %d\n",
++             exe_path.c_str(), WTERMSIG(status));
++    df_append_err(use_console, output, msg);
++    return 128 + WTERMSIG(status);
++  }
++  return 1;
++}
++
++static void* df_worker_entry(void* arg) {
++  DfCommandJob* job = static_cast<DfCommandJob*>(arg);
++  string cur_cwd;
++  {
++    pthread_mutex_lock(&g_df_cwd_mutex);
++    char cwd_buf[256];
++    if (getcwd(cwd_buf, sizeof(cwd_buf)) != NULL)
++      cur_cwd = cwd_buf;
++    pthread_mutex_unlock(&g_df_cwd_mutex);
++  }
++
++  vector<DfSegment> segs = df_split_segments(job->command);
++  int rc = 0;
++  for (size_t i = 0; i < segs.size(); ++i) {
++    rc = df_run_single_segment(segs[i].text, &cur_cwd, job->use_console,
++                               &job->output);
++    if (segs[i].next_op == DfSegment::kAnd && rc != 0)
++      break;
++    if (segs[i].next_op == DfSegment::kOr && rc == 0)
++      break;
++  }
++
++  __atomic_store_n(&job->status, rc, __ATOMIC_RELEASE);
++  uint64_t one = 1;
++  ssize_t wr = write(job->event_fd, &one, sizeof(one));
++  (void)wr;
++  return NULL;
++}
++
++}  // namespace
++
++Subprocess::Subprocess(bool use_console)
++    : fd_(-1),
++      pid_(-1),
++      worker_thread_(0),
++      worker_started_(false),
++      job_(NULL),
++      dinoforge_status_(0),
++      use_console_(use_console) {}
++
++Subprocess::~Subprocess() {
++  if (worker_started_) {
++    pthread_join(worker_thread_, NULL);
++    worker_started_ = false;
++  }
++  if (job_) {
++    delete static_cast<DfCommandJob*>(job_);
++    job_ = NULL;
++  }
++  if (fd_ >= 0)
++    close(fd_);
++}
++
++bool Subprocess::Start(SubprocessSet* set, const string& command) {
++  (void)set;
++  int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
++  if (efd < 0)
++    Fatal("eventfd: %s", strerror(errno));
++  fd_ = efd;
++
++  DfCommandJob* job = new DfCommandJob();
++  job->command = command;
++  job->use_console = use_console_;
++  job->event_fd = efd;
++  job->status = 0;
++  job_ = job;
++  pid_ = 1;
++
++  pthread_t thr;
++  pthread_attr_t attr;
++  pthread_attr_init(&attr);
++  pthread_attr_setstacksize(&attr, 512 * 1024);
++  int err = pthread_create(&thr, &attr, df_worker_entry, job);
++  pthread_attr_destroy(&attr);
++  if (err != 0) {
++    delete job;
++    job_ = NULL;
++    pid_ = -1;
++    close(fd_);
++    fd_ = -1;
++    Fatal("pthread_create: %s", strerror(err));
++  }
++  worker_thread_ = thr;
++  worker_started_ = true;
++  return true;
++}
++
++void Subprocess::OnPipeReady() {
++  uint64_t val = 0;
++  ssize_t n = read(fd_, &val, sizeof(val));
++  (void)n;
++  close(fd_);
++  fd_ = -1;
++  if (worker_started_) {
++    pthread_join(worker_thread_, NULL);
++    worker_started_ = false;
++  }
++  DfCommandJob* job = static_cast<DfCommandJob*>(job_);
++  if (job) {
++    dinoforge_status_ = __atomic_load_n(&job->status, __ATOMIC_ACQUIRE);
++    buf_.swap(job->output);
++    delete job;
++    job_ = NULL;
++  }
++}
++
++ExitStatus Subprocess::Finish() {
++  if (worker_started_) {
++    pthread_join(worker_thread_, NULL);
++    worker_started_ = false;
++  }
++  DfCommandJob* job = static_cast<DfCommandJob*>(job_);
++  if (job) {
++    dinoforge_status_ = __atomic_load_n(&job->status, __ATOMIC_ACQUIRE);
++    buf_.swap(job->output);
++    delete job;
++    job_ = NULL;
++  }
++  pid_ = -1;
++  return (dinoforge_status_ == 0) ? ExitSuccess : ExitFailure;
++}
++
++bool Subprocess::Done() const {
++  return fd_ == -1;
++}
++
++const string& Subprocess::GetOutput() const {
++  return buf_;
++}
++
++#else  // !__dinoforge__
+ 
+ Subprocess::Subprocess(bool use_console) : fd_(-1), pid_(-1),
+                                            use_console_(use_console) {
+@@ -184,6 +694,7 @@
+   return buf_;
+ }
+ 
++#endif  // !__dinoforge__
+ 
+ int SubprocessSet::interrupted_;
+ 
+@@ -192,6 +703,9 @@
+ }
+ 
+ void SubprocessSet::HandlePendingInterruption() {
++#if defined(__dinoforge__)
++  return;
++#else
+   sigset_t pending;
+   sigemptyset(&pending);
+   if (sigpending(&pending) == -1) {
+@@ -204,6 +718,7 @@
+     interrupted_ = SIGTERM;
+   else if (sigismember(&pending, SIGHUP))
+     interrupted_ = SIGHUP;
++#endif
+ }
+ 
+ SubprocessSet::SubprocessSet() {
+@@ -356,12 +871,14 @@
+ }
+ 
+ void SubprocessSet::Clear() {
++#if !defined(__dinoforge__)
+   for (vector<Subprocess*>::iterator i = running_.begin();
+        i != running_.end(); ++i)
+     // Since the foreground process is in our process group, it will receive
+     // the interruption signal (i.e. SIGINT or SIGTERM) at the same time as us.
+     if (!(*i)->use_console_)
+       kill(-(*i)->pid_, interrupted_);
++#endif
+   for (vector<Subprocess*>::iterator i = running_.begin();
+        i != running_.end(); ++i)
+     delete *i;
+diff --git a/src/subprocess.h b/src/subprocess.h
+index 9e3d2ee..9dd778c 100644
+--- a/src/subprocess.h
++++ b/src/subprocess.h
+@@ -23,6 +23,9 @@
+ #include <windows.h>
+ #else
+ #include <signal.h>
++#if defined(__dinoforge__)
++#include <pthread.h>
++#endif
+ #endif
+ 
+ // ppoll() exists on FreeBSD, but only on newer versions.
+@@ -70,6 +73,12 @@ struct Subprocess {
+ #else
+   int fd_;
+   pid_t pid_;
++#if defined(__dinoforge__)
++  pthread_t worker_thread_;
++  bool worker_started_;
++  void* job_;
++  int dinoforge_status_;
++#endif
+ #endif
+   bool use_console_;
+ 
+diff --git a/src/util.cc b/src/util.cc
+index 7668e33..66b890b 100644
+--- a/src/util.cc
++++ b/src/util.cc
+@@ -905,6 +905,10 @@ double GetLoadAverage() {
+ double GetLoadAverage() {
+     return -0.0f;
+ }
++#elif defined(__dinoforge__)
++double GetLoadAverage() {
++    return -0.0f;
++}
+ #else
+ double GetLoadAverage() {
+   double loadavg[3] = { 0.0f, 0.0f, 0.0f };

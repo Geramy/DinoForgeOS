@@ -1,0 +1,9 @@
+module dinoforge.app_compute;
+
+@kernel(targets = ["gfx1151", "gfx1201", "apple-m5-max-gpu", "adreno_810", "adreno_830", "gm20b"])
+fn vec_add(a: global *const u32, b: global *const u32, out: global *mut u32, len: u32) {
+    let tid = @loom.global_id_x();
+    if tid < len {
+        out[tid] = a[tid] + b[tid];
+    }
+}

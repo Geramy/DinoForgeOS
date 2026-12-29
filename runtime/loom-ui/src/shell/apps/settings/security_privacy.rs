@@ -5,12 +5,16 @@
 
 use crate::elements::primitives::{contains, draw_button, draw_card, draw_pill, draw_toggle_switch};
 use crate::layout::Rect;
-use crate::shell::apps::settings::AutoLockTimeout;
+use crate::shell::apps::settings::{AutoLockTimeout, SecuritySubTab};
 use crate::shell::{DIRTY_TOPBAR, DinoShell, ModernFrame, ShellAction, ShellApp};
 use runtime_abi::syscall::{GFX_OP_CIRCLE, LoomGfxCmd};
 
 impl DinoShell {
     pub(crate) fn draw_settings_security<'a>(&'a self, f: &mut ModernFrame<'a>, r: Rect) {
+        if self.trust.security_tab == SecuritySubTab::TrustAndPki {
+            self.draw_settings_trust_pki(f, r);
+            return;
+        }
         // 1. Lock Screen & PIN Action Card
         let lock_card = Rect {
             x: r.x,
@@ -151,29 +155,35 @@ impl DinoShell {
             f.push_text(cr.x + 20, cr.y + 8, 0xE2E8F0FF, 12, false, lbl);
         }
 
-        // 4. Hardware Privacy Kill Switches (Camera & Microphone)
+        // 4. Hardware Privacy Kill Switches (Camera & Microphone side-by-side)
         let priv_y = r.y + 310;
+        let kw = (r.w.saturating_sub(8)) / 2;
         let switches = [
-            ("Camera Hardware Kill Switch", self.cam_privacy_on),
-            ("Microphone Hardware Kill Switch", self.mic_privacy_on),
+            ("Camera Kill Switch", self.cam_privacy_on),
+            ("Mic Kill Switch", self.mic_privacy_on),
         ];
         for (i, (lbl, allowed)) in switches.iter().enumerate() {
             let row = Rect {
-                x: r.x,
-                y: priv_y + (i as u32) * 44,
-                w: r.w,
+                x: r.x + (i as u32) * (kw + 8),
+                y: priv_y,
+                w: kw,
                 h: 38,
             };
             if row.y + row.h > r.y + r.h + 4 {
                 break;
             }
             draw_card(f, row, 11, 0x111C34DC, 0);
-            f.push_text(row.x + 14, row.y + 11, 0xF1F5F9FF, 12, false, lbl);
-            draw_toggle_switch(f, row.x + row.w.saturating_sub(56), row.y + 7, *allowed);
+            f.push_text(row.x + 12, row.y + 11, 0xF1F5F9FF, 12, false, lbl);
+            draw_toggle_switch(f, row.x + row.w.saturating_sub(52), row.y + 7, *allowed);
         }
+
+        self.draw_settings_ssh_card(f, r);
     }
 
     pub(crate) fn click_settings_security(&mut self, r: Rect, x: u32, y: u32) -> ShellAction<'_> {
+        if self.trust.security_tab == SecuritySubTab::TrustAndPki {
+            return self.click_settings_trust_pki(r, x, y);
+        }
         let bw = (r.w.saturating_sub(36)) / 2;
         let pin_btn = Rect {
             x: r.x + 14,
@@ -182,6 +192,7 @@ impl DinoShell {
             h: 36,
         };
         if contains(pin_btn, x, y) {
+            self.ssh_input_focused = false;
             self.open_or_focus_app(ShellApp::Setup);
             self.setup_step = 3;
             self.setup_pin_stage = 0;
@@ -196,6 +207,7 @@ impl DinoShell {
             h: 36,
         };
         if contains(lock_btn, x, y) {
+            self.ssh_input_focused = false;
             self.lock_now();
             return ShellAction::LockVault;
         }
@@ -208,6 +220,7 @@ impl DinoShell {
                 h: 30,
             };
             if contains(tr, x, y) {
+                self.ssh_input_focused = false;
                 self.auto_lock = t;
                 return ShellAction::Redraw;
             }
@@ -219,17 +232,20 @@ impl DinoShell {
             h: 26,
         };
         if contains(att_btn, x, y) {
+            self.ssh_input_focused = false;
             return ShellAction::RunAttestation;
         }
         let priv_y = r.y + 310;
+        let kw = (r.w.saturating_sub(8)) / 2;
         for i in 0..2u32 {
             let row = Rect {
-                x: r.x,
-                y: priv_y + i * 44,
-                w: r.w,
+                x: r.x + i * (kw + 8),
+                y: priv_y,
+                w: kw,
                 h: 38,
             };
             if contains(row, x, y) {
+                self.ssh_input_focused = false;
                 if i == 0 {
                     self.cam_privacy_on = !self.cam_privacy_on;
                 } else {
@@ -239,6 +255,16 @@ impl DinoShell {
                 return ShellAction::Redraw;
             }
         }
+        let ssh_card = Rect {
+            x: r.x,
+            y: r.y + 356,
+            w: r.w,
+            h: 120,
+        };
+        if contains(ssh_card, x, y) {
+            return self.click_settings_ssh_card(ssh_card, x, y);
+        }
+        self.ssh_input_focused = false;
         ShellAction::Redraw
     }
 }

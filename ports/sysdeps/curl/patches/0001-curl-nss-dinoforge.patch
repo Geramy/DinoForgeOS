@@ -1,0 +1,184 @@
+--- a/lib/vtls/nss.c
++++ b/lib/vtls/nss.c
+@@ -86,6 +86,7 @@
+   char *client_nickname;
+   struct Curl_easy *data;
+   struct Curl_llist obj_list;
++  struct Curl_llist cert_list;
+   PK11GenericObject *obj_clicert;
+ };
+ 
+@@ -115,7 +116,9 @@
+   ptr->ulValueLen = (_len);                                 \
+ } while(0)
+ 
++#if NSSVERNUM < 0x030c00
+ #define CERT_NewTempCertificate __CERT_NewTempCertificate
++#endif
+ 
+ #define NUM_OF_CIPHERS sizeof(cipherlist)/sizeof(cipherlist[0])
+ static const struct cipher_s cipherlist[] = {
+@@ -547,6 +550,16 @@
+   PK11GenericObject *obj = (PK11GenericObject *) wrap->ptr;
+   (void) user;
+   PK11_DestroyGenericObject(obj);
++  free(wrap);
++}
++
++static void nss_destroy_cert(void *user, void *ptr)
++{
++  struct ptr_list_wrap *wrap = (struct ptr_list_wrap *) ptr;
++  CERTCertificate *cert = (CERTCertificate *) wrap->ptr;
++  (void) user;
++  if(cert)
++    CERT_DestroyCertificate(cert);
+   free(wrap);
+ }
+ 
+@@ -559,7 +572,99 @@
+   SECITEM_FreeItem(crl_der, PR_TRUE);
+   free(wrap);
+ }
++
++/* Load PEM X.509 CA certificates directly via NSS CERT_NewTempCertificate +
++ * CERT_ChangeCertTrust when libnsspem.so is unavailable (e.g. DinoForgeOS). */
++static CURLcode nss_load_pem_ca_file(struct ssl_connect_data *connssl,
++                                     const char *filename)
++{
++  struct ssl_backend_data *backend = connssl->backend;
++  CERTCertDBHandle *certdb = CERT_GetDefaultCertDB();
++  FILE *f;
++  char line[512];
++  size_t cap = 16384;
++  char *b64_buf;
++  size_t b64_len = 0;
++  int in_cert = 0;
++  int loaded = 0;
++
++  if(!certdb || !backend)
++    return CURLE_SSL_CACERT_BADFILE;
+ 
++  f = fopen(filename, "rb");
++  if(!f)
++    return CURLE_SSL_CACERT_BADFILE;
++
++  b64_buf = malloc(cap);
++  if(!b64_buf) {
++    fclose(f);
++    return CURLE_OUT_OF_MEMORY;
++  }
++
++  while(fgets(line, (int)sizeof(line), f)) {
++    if(strncmp(line, "-----BEGIN CERTIFICATE-----", 27) == 0) {
++      in_cert = 1;
++      b64_len = 0;
++      continue;
++    }
++    if(strncmp(line, "-----END CERTIFICATE-----", 25) == 0) {
++      if(in_cert && b64_len > 0) {
++        SECItem der_item;
++        b64_buf[b64_len] = '\0';
++        memset(&der_item, 0, sizeof(der_item));
++        if(ATOB_ConvertAsciiToItem(&der_item, b64_buf) == SECSuccess &&
++           der_item.data && der_item.len > 0) {
++          CERTCertificate *cert = CERT_NewTempCertificate(
++            certdb, &der_item, NULL, PR_FALSE, PR_TRUE);
++          if(cert) {
++            CERTCertTrust trust;
++            memset(&trust, 0, sizeof(trust));
++            trust.sslFlags = CERTDB_TRUSTED_CA | CERTDB_VALID_CA;
++            trust.emailFlags = CERTDB_TRUSTED_CA | CERTDB_VALID_CA;
++            trust.objectSigningFlags = CERTDB_TRUSTED_CA | CERTDB_VALID_CA;
++            if(CERT_ChangeCertTrust(certdb, cert, &trust) == SECSuccess) {
++              if(insert_wrapped_ptr(&backend->cert_list, cert) == CURLE_OK)
++                loaded++;
++              else
++                CERT_DestroyCertificate(cert);
++            }
++            else {
++              CERT_DestroyCertificate(cert);
++            }
++          }
++          SECITEM_FreeItem(&der_item, PR_FALSE);
++        }
++      }
++      in_cert = 0;
++      b64_len = 0;
++      continue;
++    }
++    if(in_cert) {
++      size_t i;
++      for(i = 0; line[i] != '\0'; i++) {
++        char c = line[i];
++        if(c != '\r' && c != '\n' && c != ' ' && c != '\t') {
++          if(b64_len + 2 >= cap) {
++            char *nb = realloc(b64_buf, cap * 2);
++            if(!nb) {
++              free(b64_buf);
++              fclose(f);
++              return CURLE_OUT_OF_MEMORY;
++            }
++            b64_buf = nb;
++            cap *= 2;
++          }
++          b64_buf[b64_len++] = c;
++        }
++      }
++    }
++  }
++
++  free(b64_buf);
++  fclose(f);
++  return (loaded > 0) ? CURLE_OK : CURLE_SSL_CACERT_BADFILE;
++}
++
+ static CURLcode nss_load_cert(struct ssl_connect_data *ssl,
+                               const char *filename, PRBool cacert)
+ {
+@@ -567,6 +672,11 @@
+     ? CURLE_SSL_CACERT_BADFILE
+     : CURLE_SSL_CERTPROBLEM;
+ 
++  /* Fall back to direct NSS X.509 PEM CA bundle decoding when libnsspem.so
++   * is not present (e.g. Mozilla upstream NSS on DinoForgeOS). */
++  if(cacert && !pem_module && is_file(filename))
++    return nss_load_pem_ca_file(ssl, filename);
++
+   /* libnsspem.so leaks memory if the requested file does not exist.  For more
+    * details, go to <https://bugzilla.redhat.com/734760>. */
+   if(is_file(filename))
+@@ -1590,6 +1700,7 @@
+ 
+   /* destroy all NSS objects in order to avoid failure of NSS shutdown */
+   Curl_llist_destroy(&backend->obj_list, NULL);
++  Curl_llist_destroy(&backend->cert_list, NULL);
+   backend->obj_clicert = NULL;
+ 
+   if(backend->handle) {
+@@ -1846,6 +1957,7 @@
+ 
+   /* cleanup on connection failure */
+   Curl_llist_destroy(&backend->obj_list, NULL);
++  Curl_llist_destroy(&backend->cert_list, NULL);
+ 
+   return curlerr;
+ }
+@@ -1916,6 +2028,7 @@
+ 
+   /* list of all NSS objects we need to destroy in nss_do_close() */
+   Curl_llist_init(&backend->obj_list, nss_destroy_object);
++  Curl_llist_init(&backend->cert_list, nss_destroy_cert);
+ 
+   PR_Lock(nss_initlock);
+   result = nss_setup(data);
+@@ -1929,8 +2042,8 @@
+   result = nss_load_module(&pem_module, pem_library, "PEM");
+   PR_Unlock(nss_initlock);
+   if(result == CURLE_FAILED_INIT)
+-    infof(data, "WARNING: failed to load NSS PEM library %s. Using "
+-                "OpenSSL PEM certificates will not work.", pem_library);
++    infof(data, "NSS PEM module %s not present; using direct X.509 PEM CA "
++                "loader", pem_library);
+   else if(result)
+     goto error;
+ 

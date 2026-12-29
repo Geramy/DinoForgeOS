@@ -1,0 +1,12 @@
+[package]
+name = "crtp-irq-bench"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace]
+
+[dependencies]
+kernel-driver-kit = { path = "../../dinoforge/kernel/driver-kit" }
+kernel-hal = { path = "../../dinoforge/kernel/hal" }
+kernel-net = { path = "../../dinoforge/kernel/net" }

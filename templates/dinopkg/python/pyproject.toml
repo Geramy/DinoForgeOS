@@ -1,0 +1,11 @@
+[project]
+name = "dinoforge-python-app"
+version = "0.1.0"
+description = "DinoForgeOS Python 3.13 + dinoforge.loom application"
+requires-python = ">=3.13"
+license = { text = "MIT" }
+dependencies = []
+
+[tool.dinoforge]
+python_runtime = "3.13"
+loom_bridge = "dinoforge.loom"

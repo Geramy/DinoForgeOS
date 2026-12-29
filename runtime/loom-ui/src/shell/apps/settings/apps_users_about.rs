@@ -1,16 +1,65 @@
 //! Settings -> Apps & Permissions (`grants.db` + Static ELF Audit + `perm::revoke_app`),
 //! Users & Profiles (`config/users.toml` + isolated Class C/A FBE accounts), and About Device.
 
+use super::GrantManageCmd;
 use crate::elements::primitives::{contains, draw_button, draw_card, draw_pill};
 use crate::layout::Rect;
-use crate::shell::{DinoShell, ModernFrame, ShellAction, ShellApp, ShellMode};
-use runtime_abi::syscall::{GFX_OP_CIRCLE, LoomGfxCmd};
+use crate::shell::{DinoShell, ModernFrame, ShellAction};
+use runtime_abi::syscall::{
+    GFX_OP_CIRCLE, LoomGfxCmd, PERM_KIND_AUDIO, PERM_KIND_CAMERA, PERM_KIND_DEVICE,
+    PERM_KIND_NET, PERM_KIND_PATH, PERM_OP_ALLOW,
+};
+
+fn allow_grant_cmd_for_app(app_id: &str, audit_caps: &str) -> GrantManageCmd {
+    let mut spec = [0u8; 32];
+    let mut spec_len = 0u8;
+    let mut arg0 = 0u64;
+    let perm_kind = if let Some(rest) = audit_caps.split("PATH(").nth(1) {
+        let path = rest.split(')').next().unwrap_or("");
+        let n = path.len().min(spec.len());
+        spec[..n].copy_from_slice(&path.as_bytes()[..n]);
+        spec_len = n as u8;
+        PERM_KIND_PATH
+    } else if audit_caps.contains("NET") {
+        PERM_KIND_NET
+    } else if audit_caps.contains("CAM") {
+        PERM_KIND_CAMERA
+    } else if audit_caps.contains("AUDIO") || audit_caps.contains("MIC") {
+        PERM_KIND_AUDIO
+    } else if audit_caps.contains("GPU") || audit_caps.contains("DEV") || audit_caps.contains("NFC") {
+        arg0 = 1;
+        PERM_KIND_DEVICE
+    } else if audit_caps.contains("FS") {
+        let n = app_id.len().min(spec.len());
+        spec[..n].copy_from_slice(&app_id.as_bytes()[..n]);
+        spec_len = n as u8;
+        PERM_KIND_PATH
+    } else {
+        PERM_KIND_NET
+    };
+    let mut id_buf = [0u8; 24];
+    let id_n = app_id.len().min(id_buf.len());
+    id_buf[..id_n].copy_from_slice(&app_id.as_bytes()[..id_n]);
+    GrantManageCmd {
+        op: PERM_OP_ALLOW,
+        perm_kind,
+        arg0,
+        app_id: id_buf,
+        app_id_len: id_n as u8,
+        spec,
+        spec_len,
+    }
+}
 
 impl DinoShell {
     // -------------------------------------------------------------------------
     // 1. Apps & Permissions (`perm::revoke_app` live integration + Discovered Apps)
     // -------------------------------------------------------------------------
     pub(crate) fn draw_settings_apps<'a>(&'a self, f: &mut ModernFrame<'a>, r: Rect) {
+        if self.live_grants.sub_tab == super::AppsSubTab::LiveGrantsDb {
+            self.draw_settings_live_grants(f, r);
+            return;
+        }
         f.push_text(
             r.x + 2,
             r.y,
@@ -170,6 +219,9 @@ impl DinoShell {
     }
 
     pub(crate) fn click_settings_apps(&mut self, r: Rect, x: u32, y: u32) -> ShellAction<'_> {
+        if self.live_grants.sub_tab == super::AppsSubTab::LiveGrantsDb {
+            return self.click_settings_live_grants(r, x, y);
+        }
         let has_dyn = self.installed_app_count > 0;
         let row_step: u32 = if has_dyn { 42 } else { 52 };
         let row_h: u32 = if has_dyn { 36 } else { 44 };
@@ -193,7 +245,12 @@ impl DinoShell {
                 if !self.app_perms[i].granted {
                     return ShellAction::RevokeAppPerm(self.app_perms[i].app_id);
                 }
-                return ShellAction::Redraw;
+                let cmd = allow_grant_cmd_for_app(
+                    self.app_perms[i].app_id,
+                    self.app_perms[i].audit_caps,
+                );
+                self.live_grants.apply_local_op(&cmd);
+                return ShellAction::ManageAppGrant(cmd);
             }
             cursor_y += row_step;
         }
@@ -215,7 +272,12 @@ impl DinoShell {
                     if !self.installed_apps[i].granted {
                         return ShellAction::RevokeAppPerm(self.installed_apps[i].id_str());
                     }
-                    return ShellAction::Redraw;
+                    let cmd = allow_grant_cmd_for_app(
+                        self.installed_apps[i].id_str(),
+                        self.installed_apps[i].audit_caps_str(),
+                    );
+                    self.live_grants.apply_local_op(&cmd);
+                    return ShellAction::ManageAppGrant(cmd);
                 }
                 cursor_y += 44;
             }
@@ -332,98 +394,6 @@ impl DinoShell {
         if contains(add_btn, x, y) && self.user_profile_count < self.user_profiles.len() {
             self.user_profile_count += 1;
             return ShellAction::Redraw;
-        }
-        ShellAction::Redraw
-    }
-
-    // -------------------------------------------------------------------------
-    // 3. About Phone / About Tablet / About Device
-    // -------------------------------------------------------------------------
-    pub(crate) fn draw_settings_about<'a>(&'a self, f: &mut ModernFrame<'a>, r: Rect) {
-        let hero = Rect {
-            x: r.x,
-            y: r.y,
-            w: r.w,
-            h: 74,
-        };
-        draw_card(f, hero, 14, 0x0F2744E8, 0x1E1B4BE8);
-        f.push_text(hero.x + 14, hero.y + 12, 0xF8FAFCFF, 16, true, self.device_name_str());
-        f.push_text(
-            hero.x + 14,
-            hero.y + 38,
-            0x7DD3FCFF,
-            12,
-            true,
-            "DinoForgeOS 2.2 · Pure Rust #![no_std] Modular-Monolithic",
-        );
-
-        let form_str = match self.mode {
-            ShellMode::Phone => "Smartphone (Native Portrait)",
-            ShellMode::Tablet => "Tablet / Touch-Laptop Split",
-            ShellMode::Desktop => "Desktop / Workstation",
-        };
-        let gpu = core::str::from_utf8(&self.gpu_line[..self.gpu_line_len]).unwrap_or("Loom GPU");
-        let sec = core::str::from_utf8(&self.sec_chip[..self.sec_chip_len]).unwrap_or("vTPM 2.0");
-        let machine = core::str::from_utf8(&self.machine_id[..self.machine_id_len])
-            .unwrap_or("qemu-aarch64");
-
-        let specs: [(&str, &str); 6] = [
-            ("Machine Profile", machine),
-            ("Form Factor", form_str),
-            ("GPU Compute", gpu),
-            ("Security Root", sec),
-            ("Storage & FS", "DinoFS v3 · CoW + AEAD"),
-            ("Region / Lang", self.setup_country_name()),
-        ];
-
-        let card = Rect {
-            x: r.x,
-            y: r.y + 86,
-            w: r.w,
-            h: 230,
-        };
-        draw_card(f, card, 14, 0x111C34DC, 0);
-        let val_x = card.x + if card.w < 340 { 112 } else { 142 };
-        for (i, &(k, v)) in specs.iter().enumerate() {
-            let ry = card.y + 14 + (i as u32) * 35;
-            if ry + 20 > card.y + card.h {
-                break;
-            }
-            f.push_text(card.x + 14, ry, 0x94A3B8FF, 12, false, k);
-            f.push_text(val_x, ry, 0xF8FAFCFF, 12, true, v);
-        }
-
-        let rename_btn = Rect {
-            x: r.x,
-            y: r.y + 328,
-            w: r.w,
-            h: 34,
-        };
-        if rename_btn.y + rename_btn.h <= r.y + r.h {
-            draw_button(
-                f,
-                rename_btn,
-                11,
-                0x1E293BE8,
-                0x132036E8,
-                0x7DD3FCFF,
-                12,
-                true,
-                "Rename Device or Change Region ->",
-            );
-        }
-    }
-
-    pub(crate) fn click_settings_about(&mut self, r: Rect, x: u32, y: u32) -> ShellAction<'_> {
-        let rename_btn = Rect {
-            x: r.x,
-            y: r.y + 328,
-            w: r.w,
-            h: 34,
-        };
-        if contains(rename_btn, x, y) {
-            self.open_or_focus_app(ShellApp::Setup);
-            self.setup_step = 0;
         }
         ShellAction::Redraw
     }

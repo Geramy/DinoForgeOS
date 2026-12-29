@@ -1,0 +1,18 @@
+--- a/git-compat-util.h	2026-12-28 11:10:25
++++ b/git-compat-util.h	2026-12-28 13:14:55
+@@ -1603,4 +1603,15 @@
+ 	((uintptr_t)&(ptr)->member - (uintptr_t)(ptr))
+ #endif /* !__GNUC__ */
+ 
++#ifdef __dinoforge__
++static inline int dinoforge_chmod(const char *path, mode_t mode)
++{
++	int r = chmod(path, mode);
++	if (r < 0 && errno == ENOSYS)
++		return 0;
++	return r;
++}
++#define chmod dinoforge_chmod
++#endif
++
+ #endif

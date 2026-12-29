@@ -1,64 +1,42 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: DinoForgeOS Toolchain Team <toolchain@dinoforge.os>
-Date: Sun, 27 Dec 2026 00:00:00 +0000
-Subject: [PATCH 2/2] [Clang] Add DinoForgeOS driver toolchain and target info
-
-Implements `clang::driver::toolchains::DinoForge` and registers
-`llvm::Triple::DinoForge` in `Driver.cpp` and `Basic/Targets.cpp` so
-`clang++ hello.cpp -o hello` works natively inside DinoForgeOS with zero
-extra flags:
-  - Linker: `ld.lld`
-  - C++ stdlib: `libc++` (`-lc++`, `-lc++abi`)
-  - Runtime & unwind: `compiler-rt` + `libunwind` (`-lunwind`)
-  - Default sysroot includes: `/sdk/include/c++/v1`, `/sdk/sysroot/include`, `/sdk/include`
-  - Default startup/libs/linker script: `/sdk/lib/crt0.o`, `-ldino`, `-T/sdk/targets/user-linker.ld`
----
- clang/lib/Basic/Targets.cpp                   |   6 +
- clang/lib/Basic/Targets/OSTargets.h           |  32 ++++
- clang/lib/Driver/CMakeLists.txt               |   1 +
- clang/lib/Driver/Driver.cpp                   |   4 +
- clang/lib/Driver/ToolChains/DinoForge.h       |  77 ++++++++++
- clang/lib/Driver/ToolChains/DinoForge.cpp     | 191 ++++++++++++++++++++++++++
- 6 files changed, 311 insertions(+)
- create mode 100644 clang/lib/Driver/ToolChains/DinoForge.h
- create mode 100644 clang/lib/Driver/ToolChains/DinoForge.cpp
-
 diff --git a/clang/lib/Basic/Targets.cpp b/clang/lib/Basic/Targets.cpp
-index 111111111111..222222222222 100644
+index 5d1157889..7d65fae52 100644
 --- a/clang/lib/Basic/Targets.cpp
 +++ b/clang/lib/Basic/Targets.cpp
-@@ -160,6 +160,8 @@ std::unique_ptr<TargetInfo> AllocateTarget(const llvm::Triple &Triple,
-     switch (os) {
+@@ -152,6 +152,9 @@ std::unique_ptr<TargetInfo> AllocateTarget(const llvm::Triple &Triple,
      case llvm::Triple::Fuchsia:
-       return std::make_unique<FuchsiaTargetInfo<AArch64leTargetInfo>>(Triple, Opts);
+       return std::make_unique<FuchsiaTargetInfo<AArch64leTargetInfo>>(Triple,
+                                                                       Opts);
 +    case llvm::Triple::DinoForge:
-+      return std::make_unique<DinoForgeTargetInfo<AArch64leTargetInfo>>(Triple, Opts);
-     case llvm::Triple::Linux:
-       return std::make_unique<LinuxTargetInfo<AArch64leTargetInfo>>(Triple, Opts);
-     default:
-@@ -475,6 +477,8 @@ std::unique_ptr<TargetInfo> AllocateTarget(const llvm::Triple &Triple,
-     switch (os) {
++      return std::make_unique<DinoForgeTargetInfo<AArch64leTargetInfo>>(Triple,
++                                                                        Opts);
+     case llvm::Triple::Haiku:
+       return std::make_unique<HaikuTargetInfo<AArch64leTargetInfo>>(Triple,
+                                                                     Opts);
+@@ -457,6 +460,9 @@ std::unique_ptr<TargetInfo> AllocateTarget(const llvm::Triple &Triple,
      case llvm::Triple::Fuchsia:
-       return std::make_unique<FuchsiaTargetInfo<RISCV64TargetInfo>>(Triple, Opts);
+       return std::make_unique<FuchsiaTargetInfo<RISCV64TargetInfo>>(Triple,
+                                                                     Opts);
 +    case llvm::Triple::DinoForge:
-+      return std::make_unique<DinoForgeTargetInfo<RISCV64TargetInfo>>(Triple, Opts);
-     case llvm::Triple::Linux:
-       return std::make_unique<LinuxTargetInfo<RISCV64TargetInfo>>(Triple, Opts);
-     default:
-@@ -645,6 +649,8 @@ std::unique_ptr<TargetInfo> AllocateTarget(const llvm::Triple &Triple,
-     switch (os) {
++      return std::make_unique<DinoForgeTargetInfo<RISCV64TargetInfo>>(Triple,
++                                                                      Opts);
+     case llvm::Triple::Haiku:
+       return std::make_unique<HaikuTargetInfo<RISCV64TargetInfo>>(Triple,
+                                                                   Opts);
+@@ -630,6 +636,9 @@ std::unique_ptr<TargetInfo> AllocateTarget(const llvm::Triple &Triple,
      case llvm::Triple::Fuchsia:
-       return std::make_unique<FuchsiaTargetInfo<X86_64TargetInfo>>(Triple, Opts);
+       return std::make_unique<FuchsiaTargetInfo<X86_64TargetInfo>>(Triple,
+                                                                    Opts);
 +    case llvm::Triple::DinoForge:
-+      return std::make_unique<DinoForgeTargetInfo<X86_64TargetInfo>>(Triple, Opts);
-     case llvm::Triple::Linux:
-       return std::make_unique<LinuxTargetInfo<X86_64TargetInfo>>(Triple, Opts);
-     default:
++      return std::make_unique<DinoForgeTargetInfo<X86_64TargetInfo>>(Triple,
++                                                                     Opts);
+     case llvm::Triple::KFreeBSD:
+       return std::make_unique<KFreeBSDTargetInfo<X86_64TargetInfo>>(Triple,
+                                                                     Opts);
 diff --git a/clang/lib/Basic/Targets/OSTargets.h b/clang/lib/Basic/Targets/OSTargets.h
-index 333333333333..444444444444 100644
+index c1a68f464..f9ce6dbd6 100644
 --- a/clang/lib/Basic/Targets/OSTargets.h
 +++ b/clang/lib/Basic/Targets/OSTargets.h
-@@ -260,6 +260,38 @@ public:
+@@ -916,6 +916,40 @@ public:
    }
  };
  
@@ -74,6 +52,8 @@ index 333333333333..444444444444 100644
 +    Builder.defineMacro("__unix__");
 +    if (Opts.POSIXThreads)
 +      Builder.defineMacro("_REENTRANT");
++    if (Opts.CPlusPlus)
++      Builder.defineMacro("_GNU_SOURCE");
 +  }
 +
 +public:
@@ -94,132 +74,49 @@ index 333333333333..444444444444 100644
 +  }
 +};
 +
- // Haiku Target
+ // Fuchsia Target
  template <typename Target>
- class LLVM_LIBRARY_VISIBILITY HaikuTargetInfo : public OSTargetInfo<Target> {
+ class LLVM_LIBRARY_VISIBILITY FuchsiaTargetInfo : public OSTargetInfo<Target> {
 diff --git a/clang/lib/Driver/CMakeLists.txt b/clang/lib/Driver/CMakeLists.txt
-index 555555555555..666666666666 100644
+index 0268ec49e..fb9849c97 100644
 --- a/clang/lib/Driver/CMakeLists.txt
 +++ b/clang/lib/Driver/CMakeLists.txt
-@@ -54,6 +54,7 @@ add_clang_library(clangDriver
-   ToolChains/CrossWindows.cpp
-   ToolChains/CSKYToolChain.cpp
+@@ -53,6 +53,7 @@ add_clang_library(clangDriver
    ToolChains/Cuda.cpp
+   ToolChains/Cygwin.cpp
+   ToolChains/Darwin.cpp
 +  ToolChains/DinoForge.cpp
    ToolChains/DragonFly.cpp
    ToolChains/Flang.cpp
    ToolChains/FreeBSD.cpp
 diff --git a/clang/lib/Driver/Driver.cpp b/clang/lib/Driver/Driver.cpp
-index 777777777777..888888888888 100644
+index 55748c0bc..7b421c006 100644
 --- a/clang/lib/Driver/Driver.cpp
 +++ b/clang/lib/Driver/Driver.cpp
-@@ -25,6 +25,7 @@
- #include "ToolChains/CrossWindows.h"
- #include "ToolChains/CSKYToolChain.h"
+@@ -19,6 +19,7 @@
  #include "ToolChains/Cuda.h"
+ #include "ToolChains/Cygwin.h"
+ #include "ToolChains/Darwin.h"
 +#include "ToolChains/DinoForge.h"
  #include "ToolChains/DragonFly.h"
  #include "ToolChains/FreeBSD.h"
  #include "ToolChains/Fuchsia.h"
-@@ -6385,6 +6386,9 @@ const ToolChain &Driver::getToolChain(const ArgList &Args,
+@@ -6847,6 +6848,9 @@ const ToolChain &Driver::getToolChain(const ArgList &Args,
      case llvm::Triple::Fuchsia:
        TC = std::make_unique<toolchains::Fuchsia>(*this, Target, Args);
        break;
 +    case llvm::Triple::DinoForge:
 +      TC = std::make_unique<toolchains::DinoForge>(*this, Target, Args);
 +      break;
-     case llvm::Triple::DragonFly:
-       TC = std::make_unique<toolchains::DragonFly>(*this, Target, Args);
+     case llvm::Triple::Managarm:
+       TC = std::make_unique<toolchains::Managarm>(*this, Target, Args);
        break;
-diff --git a/clang/lib/Driver/ToolChains/DinoForge.h b/clang/lib/Driver/ToolChains/DinoForge.h
-new file mode 100644
-index 000000000000..999999999999
---- /dev/null
-+++ b/clang/lib/Driver/ToolChains/DinoForge.h
-@@ -0,0 +1,77 @@
-+//===--- DinoForge.h - DinoForgeOS ToolChain Implementations ----*- C++ -*-===//
-+//
-+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
-+// See https://llvm.org/LICENSE.txt for license information.
-+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-+//
-+//===----------------------------------------------------------------------===//
-+
-+#ifndef LLVM_CLANG_LIB_DRIVER_TOOLCHAINS_DINOFORGE_H
-+#define LLVM_CLANG_LIB_DRIVER_TOOLCHAINS_DINOFORGE_H
-+
-+#include "Gnu.h"
-+#include "clang/Driver/Tool.h"
-+#include "clang/Driver/ToolChain.h"
-+
-+namespace clang {
-+namespace driver {
-+namespace tools {
-+namespace dinoforge {
-+
-+class LLVM_LIBRARY_VISIBILITY Linker final : public Tool {
-+public:
-+  Linker(const ToolChain &TC) : Tool("dinoforge::Linker", "ld.lld", TC) {}
-+
-+  bool hasIntegratedCPP() const override { return false; }
-+  bool isLinkJob() const override { return true; }
-+
-+  void ConstructJob(Compilation &C, const JobAction &JA,
-+                    const InputInfo &Output, const InputInfoList &Inputs,
-+                    const llvm::opt::ArgList &TCArgs,
-+                    const char *LinkingOutput) const override;
-+};
-+
-+} // end namespace dinoforge
-+} // end namespace tools
-+
-+namespace toolchains {
-+
-+class LLVM_LIBRARY_VISIBILITY DinoForge : public Generic_ELF {
-+public:
-+  DinoForge(const Driver &D, const llvm::Triple &Triple,
-+            const llvm::opt::ArgList &Args);
-+
-+  bool HasNativeLLVMSupport() const override { return true; }
-+  bool IsIntegratedAssemblerDefault() const override { return true; }
-+
-+  const char *getDefaultLinker() const override { return "ld.lld"; }
-+
-+  CXXStdlibType GetDefaultCXXStdlibType() const override {
-+    return ToolChain::CST_Libcxx;
-+  }
-+  RuntimeLibType GetDefaultRuntimeLibType() const override {
-+    return ToolChain::RLT_CompilerRT;
-+  }
-+  UnwindLibType
-+  GetUnwindLibType(const llvm::opt::ArgList &Args) const override {
-+    return ToolChain::UNW_Libunwind;
-+  }
-+
-+  void
-+  AddClangSystemIncludeArgs(const llvm::opt::ArgList &DriverArgs,
-+                            llvm::opt::ArgStringList &CC1Args) const override;
-+  void
-+  AddClangCXXStdlibIncludeArgs(const llvm::opt::ArgList &DriverArgs,
-+                               llvm::opt::ArgStringList &CC1Args) const override;
-+  void AddCXXStdlibLibArgs(const llvm::opt::ArgList &Args,
-+                           llvm::opt::ArgStringList &CmdArgs) const override;
-+
-+protected:
-+  Tool *buildLinker() const override;
-+};
-+
-+} // end namespace toolchains
-+} // end namespace driver
-+} // end namespace clang
-+
-+#endif // LLVM_CLANG_LIB_DRIVER_TOOLCHAINS_DINOFORGE_H
 diff --git a/clang/lib/Driver/ToolChains/DinoForge.cpp b/clang/lib/Driver/ToolChains/DinoForge.cpp
 new file mode 100644
-index 000000000000..aaaaaaaaaaaa
+index 000000000..7dbfe783c
 --- /dev/null
 +++ b/clang/lib/Driver/ToolChains/DinoForge.cpp
-@@ -0,0 +1,191 @@
+@@ -0,0 +1,246 @@
 +//===--- DinoForge.cpp - DinoForgeOS ToolChain Implementations --*- C++ -*-===//
 +//
 +// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -234,6 +131,7 @@ index 000000000000..aaaaaaaaaaaa
 +#include "clang/Driver/Driver.h"
 +#include "clang/Driver/Options.h"
 +#include "llvm/Option/ArgList.h"
++#include "llvm/Support/FileSystem.h"
 +#include "llvm/Support/Path.h"
 +
 +using namespace clang::driver;
@@ -290,45 +188,81 @@ index 000000000000..aaaaaaaaaaaa
 +  const llvm::Triple &Triple = TC.getTriple();
 +  ArgStringList CmdArgs;
 +
-+  // Target ELF64 emulation & W^X segment hygiene for DinoForgeOS user loader.
++  // Target ELF64 emulation & W^X segment hygiene for DinoForgeOS /lib/ld-dino.so.
 +  CmdArgs.push_back("-m");
 +  CmdArgs.push_back(getLLDEmulation(Triple));
 +
 +  const bool IsRelocatable = Args.hasArg(options::OPT_r);
 +  const bool IsShared = Args.hasArg(options::OPT_shared);
++  const bool IsStatic = Args.hasArg(options::OPT_static);
++  const bool IsPIE = !IsRelocatable && !IsShared && !IsStatic &&
++                     TC.isPIEDefault(Args);
 +  const bool NoStdLib = Args.hasArg(options::OPT_nostdlib);
 +  const bool NoStartFiles = NoStdLib || Args.hasArg(options::OPT_nostartfiles);
 +  const bool NoDefaultLibs = NoStdLib || Args.hasArg(options::OPT_nodefaultlibs);
 +
-+  if (!IsRelocatable && !IsShared) {
++  if (IsShared) {
++    CmdArgs.push_back("-shared");
++  } else if (IsStatic && !IsRelocatable) {
 +    CmdArgs.push_back("-static");
 +    CmdArgs.push_back("--gc-sections");
++  } else if (IsPIE) {
++    CmdArgs.push_back("-pie");
++  }
++
++  if (!IsRelocatable) {
++    CmdArgs.push_back("--eh-frame-hdr");
++    CmdArgs.push_back("--hash-style=gnu");
++    CmdArgs.push_back("--pack-dyn-relocs=relr");
++    CmdArgs.push_back("-z");
++    CmdArgs.push_back("relro");
++    CmdArgs.push_back("-z");
++    CmdArgs.push_back("now");
 +  }
 +  CmdArgs.push_back("-z");
 +  CmdArgs.push_back("noexecstack");
 +  CmdArgs.push_back("-z");
 +  CmdArgs.push_back("max-page-size=4096");
 +
-+  // Apply DinoForgeOS default user linker script unless overridden with -T.
-+  if (!IsRelocatable && !NoStdLib && !Args.hasArg(options::OPT_T)) {
-+    std::string ScriptArg =
-+        "-T" + joinSysRootPath(D, "/sdk/targets/user-linker.ld");
-+    CmdArgs.push_back(Args.MakeArgString(ScriptArg));
++  std::string MuslCrt1 = joinSysRootPath(D, IsPIE ? "/lib/Scrt1.o" : "/lib/crt1.o");
++  std::string MuslCrti = joinSysRootPath(D, "/lib/crti.o");
++  std::string MuslCrtn = joinSysRootPath(D, "/lib/crtn.o");
++  const bool HasMuslCrt = llvm::sys::fs::exists(MuslCrt1);
++
++  if (!IsRelocatable && !IsShared && !IsStatic && HasMuslCrt) {
++    CmdArgs.push_back("-dynamic-linker");
++    CmdArgs.push_back("/lib/ld-dino.so");
++  }
++
++  // Apply DinoForgeOS static user linker script when targeting static legacy SDK layout.
++  if (!IsRelocatable && IsStatic && !NoStdLib && !Args.hasArg(options::OPT_T)) {
++    std::string UserLd = joinSysRootPath(D, "/sdk/targets/user-linker.ld");
++    if (llvm::sys::fs::exists(UserLd)) {
++      CmdArgs.push_back(Args.MakeArgString("-T" + UserLd));
++    }
 +  }
 +
 +  CmdArgs.push_back("-o");
 +  CmdArgs.push_back(Output.getFilename());
 +
-+  // Default library search paths inside DinoForgeOS sysroot.
-+  CmdArgs.push_back(
-+      Args.MakeArgString("-L" + joinSysRootPath(D, "/sdk/lib")));
++  // Library search paths inside DinoForgeOS musl sysroot and SDK overlay.
++  CmdArgs.push_back(Args.MakeArgString("-L" + joinSysRootPath(D, "/lib")));
++  CmdArgs.push_back(Args.MakeArgString("-L" + joinSysRootPath(D, "/sdk/lib")));
 +  CmdArgs.push_back(
 +      Args.MakeArgString("-L" + joinSysRootPath(D, "/sdk/sysroot/lib")));
 +
-+  // Startup object (/sdk/lib/crt0.o) providing _start -> DF_SYS_PROC_GET_ARGS -> main().
-+  if (!IsRelocatable && !IsShared && !NoStartFiles) {
-+    CmdArgs.push_back(
-+        Args.MakeArgString(joinSysRootPath(D, "/sdk/lib/crt0.o")));
++  // Startup objects: musl Scrt1.o/crt1.o + crti.o, or legacy /sdk/lib/crt0.o.
++  if (!IsRelocatable && !NoStartFiles) {
++    if (!IsShared && HasMuslCrt) {
++      CmdArgs.push_back(Args.MakeArgString(MuslCrt1));
++    } else if (!IsShared &&
++               llvm::sys::fs::exists(joinSysRootPath(D, "/sdk/lib/crt0.o"))) {
++      CmdArgs.push_back(
++          Args.MakeArgString(joinSysRootPath(D, "/sdk/lib/crt0.o")));
++    }
++    if (llvm::sys::fs::exists(MuslCrti)) {
++      CmdArgs.push_back(Args.MakeArgString(MuslCrti));
++    }
 +  }
 +
 +  Args.AddAllArgs(CmdArgs, options::OPT_L);
@@ -341,14 +275,27 @@ index 000000000000..aaaaaaaaaaaa
 +    }
 +
 +    CmdArgs.push_back("--start-group");
-+    CmdArgs.push_back("-ldino");
++    CmdArgs.push_back("-lc");
++    if (llvm::sys::fs::exists(joinSysRootPath(D, "/lib/libdino.a")) ||
++        llvm::sys::fs::exists(joinSysRootPath(D, "/sdk/lib/libdino.a"))) {
++      CmdArgs.push_back("-ldino");
++    }
 +
 +    // Link compiler-rt builtins statically (no libgcc dependency).
-+    std::string BuiltinsLib =
-+        joinSysRootPath(D, std::string("/sdk/lib/libclang_rt.builtins-") +
-+                               getCompilerRTArchName(Triple) + ".a");
-+    CmdArgs.push_back(Args.MakeArgString(BuiltinsLib));
++    std::string SysrootBuiltins = joinSysRootPath(D, "/lib/libclang_rt.builtins.a");
++    if (llvm::sys::fs::exists(SysrootBuiltins)) {
++      CmdArgs.push_back(Args.MakeArgString(SysrootBuiltins));
++    } else {
++      std::string BuiltinsLib =
++          joinSysRootPath(D, std::string("/sdk/lib/libclang_rt.builtins-") +
++                                 getCompilerRTArchName(Triple) + ".a");
++      CmdArgs.push_back(Args.MakeArgString(BuiltinsLib));
++    }
 +    CmdArgs.push_back("--end-group");
++  }
++
++  if (!IsRelocatable && !NoStartFiles && llvm::sys::fs::exists(MuslCrtn)) {
++    CmdArgs.push_back(Args.MakeArgString(MuslCrtn));
 +  }
 +
 +  const char *Exec = Args.MakeArgString(TC.GetLinkerPath());
@@ -360,7 +307,9 @@ index 000000000000..aaaaaaaaaaaa
 +DinoForge::DinoForge(const Driver &D, const llvm::Triple &Triple,
 +                     const ArgList &Args)
 +    : Generic_ELF(D, Triple, Args) {
++  getProgramPaths().push_back(joinSysRootPath(D, "/bin"));
 +  getProgramPaths().push_back(joinSysRootPath(D, "/sdk/bin"));
++  getFilePaths().push_back(joinSysRootPath(D, "/lib"));
 +  getFilePaths().push_back(joinSysRootPath(D, "/sdk/lib"));
 +  getFilePaths().push_back(joinSysRootPath(D, "/sdk/sysroot/lib"));
 +}
@@ -384,7 +333,8 @@ index 000000000000..aaaaaaaaaaaa
 +  if (DriverArgs.hasArg(options::OPT_nostdlibinc))
 +    return;
 +
-+  // DinoForgeOS POSIX sysroot and libdino / C++ SDK headers.
++  // DinoForgeOS musl sysroot and SDK headers.
++  addSystemInclude(DriverArgs, CC1Args, joinSysRootPath(D, "/include"));
 +  addSystemInclude(DriverArgs, CC1Args,
 +                   joinSysRootPath(D, "/sdk/sysroot/include"));
 +  addSystemInclude(DriverArgs, CC1Args, joinSysRootPath(D, "/sdk/include"));
@@ -396,8 +346,10 @@ index 000000000000..aaaaaaaaaaaa
 +      DriverArgs.hasArg(options::OPT_nostdincxx))
 +    return;
 +
-+  // Always default to libc++ headers under /sdk/include/c++/v1.
++  // Always default to libc++ headers under /include/c++/v1 or /sdk/include/c++/v1.
 +  if (GetCXXStdlibType(DriverArgs) == ToolChain::CST_Libcxx) {
++    addSystemInclude(DriverArgs, CC1Args,
++                     joinSysRootPath(getDriver(), "/include/c++/v1"));
 +    addSystemInclude(DriverArgs, CC1Args,
 +                     joinSysRootPath(getDriver(), "/sdk/include/c++/v1"));
 +  }
@@ -411,5 +363,89 @@ index 000000000000..aaaaaaaaaaaa
 +    CmdArgs.push_back("-lunwind");
 +  }
 +}
--- 
-2.47.0
+diff --git a/clang/lib/Driver/ToolChains/DinoForge.h b/clang/lib/Driver/ToolChains/DinoForge.h
+new file mode 100644
+index 000000000..e03b09be0
+--- /dev/null
++++ b/clang/lib/Driver/ToolChains/DinoForge.h
+@@ -0,0 +1,80 @@
++//===--- DinoForge.h - DinoForgeOS ToolChain Implementations ----*- C++ -*-===//
++//
++// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
++// See https://llvm.org/LICENSE.txt for license information.
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++//
++//===----------------------------------------------------------------------===//
++
++#ifndef LLVM_CLANG_LIB_DRIVER_TOOLCHAINS_DINOFORGE_H
++#define LLVM_CLANG_LIB_DRIVER_TOOLCHAINS_DINOFORGE_H
++
++#include "Gnu.h"
++#include "clang/Driver/Tool.h"
++#include "clang/Driver/ToolChain.h"
++
++namespace clang {
++namespace driver {
++namespace tools {
++namespace dinoforge {
++
++class LLVM_LIBRARY_VISIBILITY Linker final : public Tool {
++public:
++  Linker(const ToolChain &TC) : Tool("dinoforge::Linker", "ld.lld", TC) {}
++
++  bool hasIntegratedCPP() const override { return false; }
++  bool isLinkJob() const override { return true; }
++
++  void ConstructJob(Compilation &C, const JobAction &JA,
++                    const InputInfo &Output, const InputInfoList &Inputs,
++                    const llvm::opt::ArgList &TCArgs,
++                    const char *LinkingOutput) const override;
++};
++
++} // end namespace dinoforge
++} // end namespace tools
++
++namespace toolchains {
++
++class LLVM_LIBRARY_VISIBILITY DinoForge : public Generic_ELF {
++public:
++  DinoForge(const Driver &D, const llvm::Triple &Triple,
++            const llvm::opt::ArgList &Args);
++
++  bool HasNativeLLVMSupport() const override { return true; }
++  bool IsIntegratedAssemblerDefault() const override { return true; }
++  bool isPIEDefault(const llvm::opt::ArgList &Args) const override {
++    return !Args.hasArg(options::OPT_static);
++  }
++
++  const char *getDefaultLinker() const override { return "ld.lld"; }
++
++  CXXStdlibType GetDefaultCXXStdlibType() const override {
++    return ToolChain::CST_Libcxx;
++  }
++  RuntimeLibType GetDefaultRuntimeLibType() const override {
++    return ToolChain::RLT_CompilerRT;
++  }
++  UnwindLibType
++  GetUnwindLibType(const llvm::opt::ArgList &Args) const override {
++    return ToolChain::UNW_Libunwind;
++  }
++
++  void
++  AddClangSystemIncludeArgs(const llvm::opt::ArgList &DriverArgs,
++                            llvm::opt::ArgStringList &CC1Args) const override;
++  void
++  AddClangCXXStdlibIncludeArgs(const llvm::opt::ArgList &DriverArgs,
++                               llvm::opt::ArgStringList &CC1Args) const override;
++  void AddCXXStdlibLibArgs(const llvm::opt::ArgList &Args,
++                           llvm::opt::ArgStringList &CmdArgs) const override;
++
++protected:
++  Tool *buildLinker() const override;
++};
++
++} // end namespace toolchains
++} // end namespace driver
++} // end namespace clang
++
++#endif // LLVM_CLANG_LIB_DRIVER_TOOLCHAINS_DINOFORGE_H

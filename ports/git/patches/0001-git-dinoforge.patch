@@ -1,0 +1,173 @@
+--- a/run-command.c
++++ b/run-command.c
+@@ -17,6 +17,10 @@
+ #include "config.h"
+ #include "packfile.h"
+ #include "compat/nonblock.h"
++#ifdef __dinoforge__
++#include <spawn.h>
++#include <pthread.h>
++#endif
+ 
+ void child_process_init(struct child_process *child)
+ {
+@@ -308,7 +312,7 @@
+ 	return out->v;
+ }
+ 
+-#ifndef GIT_WINDOWS_NATIVE
++#if !defined(GIT_WINDOWS_NATIVE) && !defined(__dinoforge__)
+ static int child_notifier = -1;
+ 
+ enum child_errcode {
+@@ -406,7 +410,10 @@
+ 	}
+ 	set_error_routine(old_errfn);
+ }
++#endif /* !GIT_WINDOWS_NATIVE && !__dinoforge__ */
+ 
++#ifndef GIT_WINDOWS_NATIVE
++
+ static int prepare_cmd(struct strvec *out, const struct child_process *cmd)
+ {
+ 	if (!cmd->args.v[0])
+@@ -496,6 +503,7 @@
+ 	return childenv;
+ }
+ 
++#if !defined(GIT_WINDOWS_NATIVE) && !defined(__dinoforge__)
+ struct atfork_state {
+ #ifndef NO_PTHREADS
+ 	int cs;
+@@ -539,6 +547,7 @@
+ 		"restoring signal mask");
+ #endif
+ }
++#endif /* !GIT_WINDOWS_NATIVE && !__dinoforge__ */
+ #endif /* GIT_WINDOWS_NATIVE */
+ 
+ static inline void set_cloexec(int fd)
+@@ -738,7 +747,7 @@
+ 	if (cmd->close_object_store)
+ 		close_object_store(the_repository->objects);
+ 
+-#ifndef GIT_WINDOWS_NATIVE
++#if !defined(GIT_WINDOWS_NATIVE) && !defined(__dinoforge__)
+ {
+ 	int notify_pipe[2];
+ 	int null_fd = -1;
+@@ -889,6 +898,103 @@
+ 	free(childenv);
+ }
+ end_of_spawn:
++
++#elif defined(__dinoforge__)
++{
++	static pthread_mutex_t df_spawn_cwd_lock = PTHREAD_MUTEX_INITIALIZER;
++	char **childenv = NULL;
++	struct strvec argv = STRVEC_INIT;
++	posix_spawn_file_actions_t fa;
++	int err_target = 2;
++	int spawn_rc;
++	char saved_cwd[PATH_MAX];
++	int have_saved_cwd = 0;
++
++	if (prepare_cmd(&argv, cmd) < 0) {
++		failed_errno = errno;
++		cmd->pid = -1;
++		if (!cmd->silent_exec_failure)
++			error_errno("cannot run %s", cmd->args.v[0]);
++		goto df_end_of_spawn;
++	}
++
++	trace_argv_printf(&argv.v[1], "trace: start_command:");
++
++	childenv = prep_childenv(cmd->env.v);
++	posix_spawn_file_actions_init(&fa);
++
++	if (cmd->no_stdin)
++		posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDWR, 0);
++	else if (need_in)
++		posix_spawn_file_actions_adddup2(&fa, fdin[0], 0);
++	else if (cmd->in > 0)
++		posix_spawn_file_actions_adddup2(&fa, cmd->in, 0);
++
++	if (cmd->no_stderr) {
++		posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_RDWR, 0);
++	} else if (need_err) {
++		err_target = fderr[1];
++		posix_spawn_file_actions_adddup2(&fa, fderr[1], 2);
++	} else if (cmd->err > 1) {
++		err_target = cmd->err;
++		posix_spawn_file_actions_adddup2(&fa, cmd->err, 2);
++	}
++
++	if (cmd->no_stdout) {
++		posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_RDWR, 0);
++	} else if (cmd->stdout_to_stderr) {
++		if (cmd->no_stderr)
++			posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_RDWR, 0);
++		else if (err_target != 1)
++			posix_spawn_file_actions_adddup2(&fa, err_target, 1);
++	} else if (need_out) {
++		posix_spawn_file_actions_adddup2(&fa, fdout[1], 1);
++	} else if (cmd->out > 1) {
++		posix_spawn_file_actions_adddup2(&fa, cmd->out, 1);
++	}
++
++	if (cmd->dir) {
++		pthread_mutex_lock(&df_spawn_cwd_lock);
++		if (getcwd(saved_cwd, sizeof(saved_cwd)) != NULL)
++			have_saved_cwd = 1;
++		if (chdir(cmd->dir) != 0) {
++			failed_errno = errno;
++			if (have_saved_cwd)
++				(void)chdir(saved_cwd);
++			pthread_mutex_unlock(&df_spawn_cwd_lock);
++			cmd->pid = -1;
++			if (!cmd->silent_exec_failure)
++				error_errno("cannot chdir to '%s' for %s", cmd->dir, cmd->args.v[0]);
++			posix_spawn_file_actions_destroy(&fa);
++			strvec_clear(&argv);
++			free(childenv);
++			goto df_end_of_spawn;
++		}
++	}
++
++	spawn_rc = posix_spawn(&cmd->pid, argv.v[1], &fa, NULL,
++			       (char *const *)(argv.v + 1), childenv);
++	if (cmd->dir) {
++		if (have_saved_cwd)
++			(void)chdir(saved_cwd);
++		pthread_mutex_unlock(&df_spawn_cwd_lock);
++	}
++
++	if (spawn_rc != 0) {
++		failed_errno = spawn_rc;
++		cmd->pid = -1;
++		errno = spawn_rc;
++		if (!cmd->silent_exec_failure || spawn_rc != ENOENT)
++			error_errno("cannot spawn %s", cmd->args.v[0]);
++	} else if (cmd->clean_on_exit) {
++		mark_child_for_cleanup(cmd->pid, cmd);
++	}
++
++	posix_spawn_file_actions_destroy(&fa);
++	strvec_clear(&argv);
++	free(childenv);
++}
++df_end_of_spawn:
+ 
+ #else
+ {
+--- a/setup.c
++++ b/setup.c
+@@ -1985,7 +1985,7 @@
+ 
+ int daemonize(void)
+ {
+-#ifdef NO_POSIX_GOODIES
++#if defined(NO_POSIX_GOODIES) || defined(__dinoforge__)
+ 	errno = ENOSYS;
+ 	return -1;
+ #else

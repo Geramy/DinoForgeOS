@@ -1,0 +1,29 @@
+[package]
+name = "dinopkg-hub"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Lightweight DinoForgeOS dinopkg-hub registry, SQLite WAL persistence, 5-Tier PKI X.509 issuance/CRL, live SSE/WS verification streaming, and Merkle transparency server"
+build = "build.rs"
+
+[workspace]
+
+[features]
+default = ["verifier"]
+verifier = ["dep:dinopkg-verifier"]
+
+[dependencies]
+base64 = "0.22"
+blake3 = "1"
+bytes = "=1.11.1"
+dinopkg-core = { path = "../core" }
+dinopkg-verifier = { path = "../verifier", optional = true }
+hex = "0.4"
+http = "=1.4.0"
+semver = { version = "1", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "=1.51.1", features = ["full"] }
+uuid = { version = "1", features = ["v4"] }

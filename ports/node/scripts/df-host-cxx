@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Host C++ compiler wrapper (macOS ARM64 host tools: torque, node_js2c, etc.)
+# Filters Linux-only flags injected by Node's GYP when --dest-os=linux --cross-compiling,
+# and redirects target libuv include/lib paths to Homebrew host libuv for host tools.
+
+LLVM_BIN="${DINOFORGE_LLVM_BIN:-/opt/homebrew/opt/llvm@21/bin}"
+CXX_HOST="${DINOFORGE_HOST_CXX:-/usr/bin/clang++}"
+if [[ ! -x "${CXX_HOST}" && -x "${LLVM_BIN}/clang++" ]]; then
+    CXX_HOST="${LLVM_BIN}/clang++"
+fi
+HOST_LIBUV_DIR="${DINOFORGE_HOST_LIBUV:-/opt/homebrew/opt/libuv}"
+
+args=()
+sysroot_inc="${DINOFORGE_SYSROOT:-}/include"
+sysroot_lib="${DINOFORGE_SYSROOT:-}/lib"
+for a in "$@"; do
+    case "${a}" in
+        -rdynamic|-pthread|-Wl,--export-dynamic|-Wl,--whole-archive|-Wl,--no-whole-archive|-Wl,-z,*|-Wl,--start-group|-Wl,--end-group|-lrt|-latomic)
+            ;;
+        -luv)
+            if [[ -d "${HOST_LIBUV_DIR}/lib" ]]; then
+                args+=("-L${HOST_LIBUV_DIR}/lib" "-Wl,-rpath,${HOST_LIBUV_DIR}/lib" "-luv")
+            fi
+            ;;
+        -I*/uv-inc)
+            if [[ -d "${HOST_LIBUV_DIR}/include" ]]; then
+                args+=("-I${HOST_LIBUV_DIR}/include")
+            fi
+            ;;
+        *)
+            if [[ -n "${sysroot_inc}" && "${a}" == "-I${sysroot_inc}" ]]; then
+                continue
+            fi
+            if [[ -n "${sysroot_lib}" && "${a}" == "-L${sysroot_lib}" ]]; then
+                continue
+            fi
+            args+=("${a}")
+            ;;
+    esac
+done
+
+exec "${CXX_HOST}" "${args[@]}"

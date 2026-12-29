@@ -8,6 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <dinoforge/abi.h>
+#include <dinoforge/window.h>
 
 #ifdef __cplusplus
 extern "C" {

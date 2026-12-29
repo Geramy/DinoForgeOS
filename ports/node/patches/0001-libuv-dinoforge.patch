@@ -1,0 +1,539 @@
+diff -ruN --exclude=.git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt	2026-12-27 18:21:15
++++ b/CMakeLists.txt	2026-12-28 00:11:55
+@@ -277,6 +277,9 @@
+        src/unix/random-getentropy.c
+        src/unix/random-getrandom.c
+        src/unix/random-sysctl-linux.c)
++  if(DINOFORGE)
++    list(APPEND uv_sources src/unix/dinoforge.c)
++  endif()
+ endif()
+ 
+ if(APPLE OR CMAKE_SYSTEM_NAME MATCHES "Android|Linux")
+diff -ruN --exclude=.git a/include/uv/unix.h b/include/uv/unix.h
+--- a/include/uv/unix.h	2026-12-27 18:21:15
++++ b/include/uv/unix.h	2026-12-28 00:11:55
+@@ -45,7 +45,9 @@
+ 
+ #include "uv/threadpool.h"
+ 
+-#if defined(__linux__)
++#if defined(__dinoforge__)
++# include "uv/dinoforge.h"
++#elif defined(__linux__)
+ # include "uv/linux.h"
+ #elif defined (__MVS__)
+ # include "uv/os390.h"
+diff -ruN --exclude=.git a/src/unix/core.c b/src/unix/core.c
+--- a/src/unix/core.c	2026-12-27 18:21:15
++++ b/src/unix/core.c	2026-12-28 00:11:55
+@@ -613,6 +613,8 @@
+   rc = syscall(SYS_close, fd);
+   __sanitizer_syscall_post_close(rc, fd);
+   return rc;
++#elif defined(__dinoforge__)
++  return close(fd);
+ #elif defined(__linux__) && !defined(__SANITIZE_THREAD__)
+   return syscall(SYS_close, fd);
+ #else
+@@ -1243,6 +1245,29 @@
+       break;
+   }
+ 
++#ifdef __dinoforge__
++  if (r != 0 || result == NULL) {
++    const char* home = getenv("HOME");
++    const char* uname = "admin";
++    const char* sh = "/bin/sh";
++    if (home == NULL || home[0] == '\0')
++      home = "/";
++    name_size = strlen(uname) + 1;
++    homedir_size = strlen(home) + 1;
++    shell_size = strlen(sh) + 1;
++    pwd->username = uv__malloc(name_size + homedir_size + shell_size);
++    if (pwd->username == NULL)
++      return UV_ENOMEM;
++    memcpy(pwd->username, uname, name_size);
++    pwd->homedir = pwd->username + name_size;
++    memcpy(pwd->homedir, home, homedir_size);
++    pwd->shell = pwd->homedir + homedir_size;
++    memcpy(pwd->shell, sh, shell_size);
++    pwd->uid = uid;
++    pwd->gid = 0;
++    return 0;
++  }
++#endif
+   if (r != 0)
+     return UV__ERR(r);
+ 
+diff -ruN --exclude=.git a/include/uv.h b/include/uv.h
+--- a/include/uv.h	2026-12-27 18:21:15
++++ b/include/uv.h	2026-12-28 00:22:00
+@@ -801,7 +801,9 @@
+   /* Raw input mode (On Windows, ENABLE_WINDOW_INPUT is also enabled) */
+   UV_TTY_MODE_RAW,
+   /* Binary-safe I/O mode for IPC (Unix-only) */
+-  UV_TTY_MODE_IO
++  UV_TTY_MODE_IO,
++  /* Raw input mode (libuv 1.50 alias on Unix) */
++  UV_TTY_MODE_RAW_VT
+ } uv_tty_mode_t;
+ 
+ typedef enum {
+@@ -1288,6 +1290,7 @@
+ } uv_rusage_t;
+ 
+ UV_EXTERN int uv_getrusage(uv_rusage_t* rusage);
++UV_EXTERN int uv_getrusage_thread(uv_rusage_t* rusage);
+ 
+ UV_EXTERN int uv_os_homedir(char* buffer, size_t* size);
+ UV_EXTERN int uv_os_tmpdir(char* buffer, size_t* size);
+@@ -1898,6 +1899,8 @@
+ UV_EXTERN uv_thread_t uv_thread_self(void);
+ UV_EXTERN int uv_thread_join(uv_thread_t *tid);
+ UV_EXTERN int uv_thread_equal(const uv_thread_t* t1, const uv_thread_t* t2);
++UV_EXTERN int uv_thread_setname(const char* name);
++UV_EXTERN int uv_thread_getname(uv_thread_t* tid, char* name, size_t size);
+ 
+ /* The presence of these unions force similar struct layout. */
+ #define XX(_, name) uv_ ## name ## _t name;
+diff -ruN --exclude=.git a/src/unix/internal.h b/src/unix/internal.h
+--- a/src/unix/internal.h	2026-12-27 18:21:15
++++ b/src/unix/internal.h	2026-12-28 00:11:55
+@@ -329,6 +329,18 @@
+ FILE* uv__open_file(const char* path);
+ int uv__search_path(const char* prog, char* buf, size_t* buflen);
+ void uv__wait_children(uv_loop_t* loop);
++#ifdef __dinoforge__
++void uv__dinoforge_record_exepath(const char* argv0);
++int uv__dinoforge_process_init(uv_loop_t* loop);
++void uv__dinoforge_platform_loop_delete(uv_loop_t* loop);
++void uv__dinoforge_process_close(uv_process_t* handle);
++int uv__dinoforge_spawn(uv_loop_t* loop,
++                        uv_process_t* process,
++                        const uv_process_options_t* options,
++                        int stdio_count,
++                        int (*pipes)[2],
++                        pid_t* pid_out);
++#endif
+ 
+ /* random */
+ int uv__random_devurandom(void* buf, size_t buflen);
+diff -ruN --exclude=.git a/src/unix/linux.c b/src/unix/linux.c
+--- a/src/unix/linux.c	2026-12-27 18:21:15
++++ b/src/unix/linux.c	2026-12-28 00:11:55
+@@ -42,7 +42,9 @@
+ #include <net/if.h>
+ #include <netpacket/packet.h>
+ #include <sys/epoll.h>
++#ifndef __dinoforge__
+ #include <sys/inotify.h>
++#endif
+ #include <sys/mman.h>
+ #include <sys/param.h>
+ #include <sys/prctl.h>
+@@ -266,6 +268,7 @@
+   struct watcher_list* rbh_root;
+ };
+ 
++#ifndef __dinoforge__
+ static int uv__inotify_fork(uv_loop_t* loop, struct watcher_list* root);
+ static void uv__inotify_read(uv_loop_t* loop,
+                              uv__io_t* w,
+@@ -274,6 +277,7 @@
+                             const struct watcher_list* b);
+ static void maybe_free_watcher_list(struct watcher_list* w,
+                                     uv_loop_t* loop);
++#endif
+ 
+ static void uv__epoll_ctl_flush(int epollfd,
+                                 struct uv__iou* ctl,
+@@ -286,9 +290,12 @@
+                                int fd,
+                                struct epoll_event* e);
+ 
++#ifndef __dinoforge__
+ RB_GENERATE_STATIC(watcher_root, watcher_list, entry, compare_watchers)
++#endif
+ 
+ 
++#ifndef __dinoforge__
+ static struct watcher_root* uv__inotify_watchers(uv_loop_t* loop) {
+   /* This cast works because watcher_root is a struct with a pointer as its
+    * sole member. Such type punning is unsafe in the presence of strict
+@@ -297,6 +304,7 @@
+    */
+   return (struct watcher_root*) &loop->inotify_watchers;
+ }
++#endif
+ 
+ 
+ unsigned uv__kernel_version(void) {
+@@ -456,6 +464,9 @@
+ 
+ 
+ static int uv__use_io_uring(void) {
++#ifdef __dinoforge__
++  return 0;
++#else
+ #if defined(__ANDROID_API__)
+   return 0;  /* Possibly available but blocked by seccomp. */
+ #elif defined(__arm__) && __SIZEOF_POINTER__ == 4
+@@ -494,6 +505,7 @@
+ 
+   return use > 0;
+ #endif
++#endif
+ }
+ 
+ 
+@@ -656,6 +668,12 @@
+ 
+ 
+ int uv__io_fork(uv_loop_t* loop) {
++#ifdef __dinoforge__
++  uv__close(loop->backend_fd);
++  loop->backend_fd = -1;
++  uv__platform_loop_delete(loop);
++  return uv__platform_loop_init(loop);
++#else
+   int err;
+   struct watcher_list* root;
+ 
+@@ -672,10 +690,14 @@
+     return err;
+ 
+   return uv__inotify_fork(loop, root);
++#endif
+ }
+ 
+ 
+ void uv__platform_loop_delete(uv_loop_t* loop) {
++#ifdef __dinoforge__
++  uv__dinoforge_platform_loop_delete(loop);
++#endif
+   uv__loop_internal_fields_t* lfields;
+ 
+   lfields = uv__get_internal_fields(loop);
+@@ -1349,6 +1371,10 @@
+ void uv__io_poll(uv_loop_t* loop, int timeout) {
+   uv__loop_internal_fields_t* lfields;
++#ifdef __dinoforge__
++  struct epoll_event events[256];
++#else
+   struct epoll_event events[1024];
++#endif
+   struct epoll_event prep[256];
+   struct uv__invalidate inv;
+   struct epoll_event* pe;
+@@ -1425,7 +1447,16 @@
+     if (!epoll_ctl(epollfd, op, fd, &e))
+       continue;
+ 
++#ifdef __dinoforge__
++    if (errno == EINVAL || errno == EPERM)
++      continue;
++#endif
++
+     assert(op == EPOLL_CTL_ADD);
++#ifdef __dinoforge__
++    assert(errno == EEXIST || errno == EBUSY);
++#else
+     assert(errno == EEXIST);
++#endif
+ 
+     /* File descriptor that's been watched before, update event mask. */
+@@ -1472,7 +1503,13 @@
+     if (nfds == -1)
+       assert(errno == EINTR);
+-    else if (nfds == 0)
++    else if (nfds == 0) {
++#ifdef __dinoforge__
++      if (timeout == -1)
++        goto update_timeout;
++#else
+       /* Unlimited timeout should only return with events or signal. */
+       assert(timeout != -1);
++#endif
++    }
+ 
+     if (nfds == 0 || nfds == -1) {
+@@ -1655,6 +1682,7 @@
+ }
+ 
+ 
++#ifndef __dinoforge__
+ int uv_resident_set_memory(size_t* rss) {
+   char buf[1024];
+   const char* s;
+@@ -1689,6 +1717,7 @@
+ err:
+   return UV_EINVAL;
+ }
++#endif
+ 
+ int uv_uptime(double* uptime) {
+   struct timespec now;
+@@ -1710,6 +1739,7 @@
+ }
+ 
+ 
++#ifndef __dinoforge__
+ int uv_cpu_info(uv_cpu_info_t** ci, int* count) {
+ #if defined(__PPC__)
+   static const char model_marker[] = "cpu\t\t: ";
+@@ -2038,6 +2068,7 @@
+   prctl(PR_SET_NAME, title);  /* Only copies first 16 characters. */
+ #endif
+ }
++#endif /* !__dinoforge__ */
+ 
+ 
+ static uint64_t uv__read_proc_meminfo(const char* what) {
+@@ -2206,6 +2237,7 @@
+   return high < max ? high : max;
+ }
+ 
++#ifndef __dinoforge__
+ uint64_t uv_get_constrained_memory(void) {
+   char buf[1024];
+ 
+@@ -2254,6 +2286,8 @@
+   return uv__read_uint64(filename);
+ }
+ 
++#endif
++#ifndef __dinoforge__
+ uint64_t uv_get_available_memory(void) {
+   char buf[1024];
+   uint64_t constrained;
+@@ -2398,6 +2432,8 @@
+   return 0;
+ }
+ 
++#endif
++#ifndef __dinoforge__
+ int uv__get_constrained_cpu(uv__cpu_constraint* constraint) {
+   char cgroup[1024];
+ 
+@@ -2413,6 +2449,7 @@
+   else
+     return uv__get_cgroupv1_constrained_cpu(cgroup, constraint);
+ }
++#endif
+ 
+ 
+ void uv_loadavg(double avg[3]) {
+@@ -2432,6 +2469,7 @@
+ }
+ 
+ 
++#ifndef __dinoforge__
+ static int compare_watchers(const struct watcher_list* a,
+                             const struct watcher_list* b) {
+   if (a->wd < b->wd) return -1;
+@@ -2706,3 +2744,4 @@
+ void uv__fs_event_close(uv_fs_event_t* handle) {
+   uv_fs_event_stop(handle);
+ }
++#endif
+diff -ruN --exclude=.git a/src/unix/process.c b/src/unix/process.c
+--- a/src/unix/process.c	2026-12-27 18:21:15
++++ b/src/unix/process.c	2026-12-28 00:11:55
+@@ -64,14 +64,20 @@
+ # include "zos-base.h"
+ #endif
+ 
+-#ifdef UV_HAVE_KQUEUE
++#ifdef __dinoforge__
++/* DinoForgeOS uses zero-fork posix_spawn + TaskWait async reaper. */
++#elif defined(UV_HAVE_KQUEUE)
+ #include <sys/event.h>
+ #else
+ #define UV_USE_SIGCHLD
+ #endif
+ 
+ 
+-#ifdef UV_USE_SIGCHLD
++#ifdef __dinoforge__
++int uv__process_init(uv_loop_t* loop) {
++  return uv__dinoforge_process_init(loop);
++}
++#elif defined(UV_USE_SIGCHLD)
+ static void uv__chld(uv_signal_t* handle, int signum) {
+   assert(signum == SIGCHLD);
+   uv__wait_children(handle->loop);
+@@ -98,6 +104,7 @@
+ #endif
+ 
+ 
++#ifndef __dinoforge__
+ void uv__wait_children(uv_loop_t* loop) {
+   uv_process_t* process;
+   int exit_status;
+@@ -176,6 +183,8 @@
+   assert(uv__queue_empty(&pending));
+ }
+ 
++#endif /* !__dinoforge__ */
++
+ /*
+  * Used for initializing stdio streams like options.stdin_stream. Returns
+  * zero on success. See also the cleanup section in uv_spawn().
+@@ -844,12 +853,22 @@
+   return 0;
+ }
+ 
++#ifdef __dinoforge__
+ static int uv__spawn_and_init_child(
+     uv_loop_t* loop,
+     const uv_process_options_t* options,
+     int stdio_count,
+     int (*pipes)[2],
+     pid_t* pid) {
++  return uv__dinoforge_spawn(loop, NULL, options, stdio_count, pipes, pid);
++}
++#else
++static int uv__spawn_and_init_child(
++    uv_loop_t* loop,
++    const uv_process_options_t* options,
++    int stdio_count,
++    int (*pipes)[2],
++    pid_t* pid) {
+   int signal_pipe[2] = { -1, -1 };
+   int status;
+   int err;
+@@ -948,6 +967,7 @@
+ 
+   return err;
+ }
++#endif /* !__dinoforge__ */
+ #endif /* ISN'T TARGET_OS_TV || TARGET_OS_WATCH */
+ 
+ int uv_spawn(uv_loop_t* loop,
+@@ -1007,7 +1027,11 @@
+ #endif
+ 
+   /* Spawn the child */
++#ifdef __dinoforge__
++  exec_errorno = uv__dinoforge_spawn(loop, process, options, stdio_count, pipes, &pid);
++#else
+   exec_errorno = uv__spawn_and_init_child(loop, options, stdio_count, pipes, &pid);
++#endif
+ 
+ #if 0
+   /* This runs into a nodejs issue (it expects initialized streams, even if the
+@@ -1021,7 +1045,7 @@
+    * fail to open a stdio handle. This ensures we can eventually reap the child
+    * with waitpid. */
+   if (exec_errorno == 0) {
+-#ifndef UV_USE_SIGCHLD
++#if !defined(UV_USE_SIGCHLD) && !defined(__dinoforge__)
+     struct kevent event;
+     EV_SET(&event, pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, 0);
+     if (kevent(loop->backend_fd, &event, 1, NULL, 0, NULL)) {
+@@ -1100,7 +1124,12 @@
+ }
+ 
+ 
++#ifdef __dinoforge__
+ void uv__process_close(uv_process_t* handle) {
++  uv__dinoforge_process_close(handle);
++}
++#else
++void uv__process_close(uv_process_t* handle) {
+   uv__queue_remove(&handle->queue);
+   uv__handle_stop(handle);
+ #ifdef UV_USE_SIGCHLD
+@@ -1108,3 +1137,4 @@
+     uv_signal_stop(&handle->loop->child_watcher);
+ #endif
+ }
++#endif /* !__dinoforge__ */
+diff -ruN --exclude=.git a/src/unix/procfs-exepath.c b/src/unix/procfs-exepath.c
+--- a/src/unix/procfs-exepath.c	2026-12-27 18:21:15
++++ b/src/unix/procfs-exepath.c	2026-12-28 00:11:55
+@@ -25,6 +25,7 @@
+ #include <stddef.h>
+ #include <unistd.h>
+ 
++#ifndef __dinoforge__
+ int uv_exepath(char* buffer, size_t* size) {
+   ssize_t n;
+ 
+@@ -43,3 +44,4 @@
+ 
+   return 0;
+ }
++#endif
+diff -ruN --exclude=.git a/src/unix/proctitle.c b/src/unix/proctitle.c
+--- a/src/unix/proctitle.c	2026-12-27 18:21:15
++++ b/src/unix/proctitle.c	2026-12-28 00:11:55
+@@ -53,6 +53,10 @@
+   if (argc <= 0)
+     return argv;
+ 
++#ifdef __dinoforge__
++  uv__dinoforge_record_exepath(argv[0]);
++#endif
++
+   pt.str = argv[0];
+   pt.len = strlen(argv[0]);
+   pt.cap = pt.len + 1;
+diff -ruN --exclude=.git a/src/unix/random-sysctl-linux.c b/src/unix/random-sysctl-linux.c
+--- a/src/unix/random-sysctl-linux.c	2026-12-27 18:21:15
++++ b/src/unix/random-sysctl-linux.c	2026-12-28 00:11:55
+@@ -67,7 +67,7 @@
+      * At least arm64 never had a _sysctl system call and therefore doesn't
+      * have a SYS__sysctl define either.
+      */
+-#ifdef SYS__sysctl
++#if defined(SYS__sysctl) && !defined(__dinoforge__)
+     if (syscall(SYS__sysctl, &args) == -1)
+       return UV__ERR(errno);
+ #else
+diff -ruN --exclude=.git a/src/unix/tty.c b/src/unix/tty.c
+--- a/src/unix/tty.c	2026-12-27 18:21:15
++++ b/src/unix/tty.c	2026-12-28 00:25:00
+@@ -314,6 +314,7 @@
+     case UV_TTY_MODE_NORMAL:
+       break;
+     case UV_TTY_MODE_RAW:
++    case UV_TTY_MODE_RAW_VT:
+       tmp.c_iflag &= ~(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
+       tmp.c_oflag |= (ONLCR);
+       tmp.c_cflag |= (CS8);
+diff -ruN --exclude=.git a/src/unix/tcp.c b/src/unix/tcp.c
+--- a/src/unix/tcp.c	2026-12-27 18:21:15
++++ b/src/unix/tcp.c	2026-12-28 02:20:00
+@@ -316,7 +316,11 @@
+    * and actually the tcp three-way handshake is completed.
+    */
+   if (r == -1 && errno != 0) {
++#ifdef __dinoforge__
++    if (errno == EINPROGRESS || errno == EAGAIN)
++#else
+     if (errno == EINPROGRESS)
++#endif
+       ; /* not an error */
+     else if (errno == ECONNREFUSED
+ #if defined(__OpenBSD__)
+diff -ruN --exclude=.git a/src/unix/thread.c b/src/unix/thread.c
+--- a/src/unix/thread.c	2026-12-27 18:21:15
++++ b/src/unix/thread.c	2026-12-28 02:52:32
+@@ -723,8 +723,13 @@
+     return UV__ERR(err);
+ 
+   err = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
++  if (err)
++    goto error2;
++#ifdef __dinoforge__
++  err = pthread_condattr_setpshared(&attr, PTHREAD_PROCESS_SHARED);
+   if (err)
+     goto error2;
++#endif
+ 
+   err = pthread_cond_init(cond, &attr);
+   if (err)
+

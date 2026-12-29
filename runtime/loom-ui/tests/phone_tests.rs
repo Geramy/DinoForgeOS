@@ -457,7 +457,7 @@ fn loom_ui_renders_desktop_and_text_to_hardware_buffer() {
     let mut fb = [0u32; 320 * 200];
     let mut surf = HardwareSurface::new(fb.as_mut_ptr(), 0x8000_0000, 320, 200, 320, true);
     let mut eng = LoomDesktopEngine::new(DirectScanoutChip::new(), 320, 200);
-    let frame = compose_desktop_workspace(320, 200, "USER GERAMY", "VTPM2 FBE");
+    let frame = compose_desktop_workspace(320, 200, "USER ADMIN", "VTPM2 FBE");
     assert!(eng.render_frame(frame.cmds(), Some(&mut surf)));
     for t in frame.texts() {
         surf.draw_text(t.x, t.y, t.rgba, t.text);
@@ -476,7 +476,7 @@ fn login_greeter_passphrase_enter_unlocks_workspace() {
     }
     assert_eq!(sess.passphrase(), "dino");
 
-    let greeter = sess.compose_frame("GERAMY", "VTPM2 FBE");
+    let greeter = sess.compose_frame("ADMIN", "VTPM2 FBE");
     assert!(greeter.texts().iter().any(|t| t.text == "****"));
 
     assert_eq!(
@@ -575,7 +575,7 @@ fn live_state_injection_multi_window_and_terminal_spawn_action() {
     sess.mark_unlocked();
 
     sess.open_window(AppTab::Files);
-    let pre = sess.compose_frame("GERAMY", "VTPM2");
+    let pre = sess.compose_frame("ADMIN", "VTPM2");
     assert!(!pre.texts().iter().any(|t| t.text.contains("FBE VAULT MOUNTED")));
     assert!(pre.texts().iter().any(|t| t.text == "NO FILES LOADED"));
 
@@ -597,7 +597,7 @@ fn live_state_injection_multi_window_and_terminal_spawn_action() {
     assert_eq!(sess.open_window_count(), MAX_WINDOWS);
     assert_eq!(sess.focused_window_index(), AppTab::GpuDma.index());
 
-    let frame = sess.compose_frame("GERAMY", "VTPM2");
+    let frame = sess.compose_frame("ADMIN", "VTPM2");
     assert!(frame.texts().iter().any(|t| t.text == "bin/ls"));
     assert!(frame.texts().iter().any(|t| t.text == "TPM2 SEALED UID=1000"));
     assert!(frame.texts().iter().any(|t| t.text == "GFX1151 40CU"));
@@ -617,7 +617,7 @@ fn live_state_injection_multi_window_and_terminal_spawn_action() {
     );
 
     sess.push_terminal_output("GPU VEC_ADD PASS");
-    let term_frame = sess.compose_frame("GERAMY", "VTPM2");
+    let term_frame = sess.compose_frame("ADMIN", "VTPM2");
     assert!(term_frame.texts().iter().any(|t| t.text == "GPU VEC_ADD PASS"));
 
     for &b in b"clear" {
@@ -656,7 +656,7 @@ fn terminal_typing_and_enter_emits_run_command_and_records_history() {
     assert_eq!(sess.last_command(), Some("ls /bin"));
     assert_eq!(sess.history_entry(0), Some("ls /bin"));
 
-    let frame = sess.compose_frame("GERAMY", "VTPM2");
+    let frame = sess.compose_frame("ADMIN", "VTPM2");
     assert!(frame.texts().iter().any(|t| t.text == "ls /bin"));
 }
 

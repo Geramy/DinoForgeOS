@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+LLVM_BIN="${DINOFORGE_LLVM_BIN:-/opt/homebrew/opt/llvm@21/bin}"
+if [[ ! -x "${LLVM_BIN}/llvm-ranlib" ]]; then
+    LLVM_BIN="/opt/homebrew/opt/llvm/bin"
+fi
+exec "${LLVM_BIN}/llvm-ranlib" "$@"

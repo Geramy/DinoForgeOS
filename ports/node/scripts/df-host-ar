@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Host ar wrapper (macOS): strips GNU thin-archive flag 'T' because Apple's ld
+# cannot link thin archives (!<thin>), then invokes llvm-ar (supports @file-list).
+
+LLVM_BIN="${DINOFORGE_LLVM_BIN:-/opt/homebrew/opt/llvm@21/bin}"
+if [[ ! -x "${LLVM_BIN}/llvm-ar" ]]; then
+    LLVM_BIN="/opt/homebrew/opt/llvm/bin"
+fi
+AR_HOST="${LLVM_BIN}/llvm-ar"
+
+if [[ $# -ge 2 ]]; then
+    flags="${1//T/}"
+    shift
+    out="$1"
+    shift
+    if [[ "${out}" == *.a ]]; then
+        rm -f "${out}"
+    fi
+    exec "${AR_HOST}" "${flags}" "${out}" "$@"
+fi
+
+exec "${AR_HOST}" "$@"

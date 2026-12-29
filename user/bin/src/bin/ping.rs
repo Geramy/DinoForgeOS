@@ -21,9 +21,24 @@ fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
     let mut out = Console;
-    let mut arg_buf = [0u8; 128];
+    let mut arg_buf = [0u8; 512];
     let alen = proc::get_args(&mut arg_buf);
-    let arg = core::str::from_utf8(&arg_buf[..alen]).unwrap_or("").trim();
+    let raw = core::str::from_utf8(&arg_buf[..alen.min(arg_buf.len())]).unwrap_or("");
+    let arg = if raw.contains('\0') {
+        let mut parts = raw.split('\0').filter(|s| !s.is_empty());
+        match parts.next() {
+            Some(first) if first == "ping" || first.ends_with("/ping") => parts.next().unwrap_or(""),
+            Some(first) => first,
+            None => "",
+        }
+    } else {
+        let mut parts = raw.trim().split_whitespace();
+        match parts.next() {
+            Some(first) if first == "ping" || first.ends_with("/ping") => parts.next().unwrap_or(""),
+            Some(first) => first,
+            None => "",
+        }
+    };
     let dst = parse_ipv4(arg).unwrap_or([10, 0, 2, 2]);
     match net::ping(dst, 1) {
         Ok(bytes) => {

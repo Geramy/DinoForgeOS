@@ -21,9 +21,11 @@ if(NOT DEFINED CMAKE_SYSTEM_NAME OR "${CMAKE_SYSTEM_NAME}" STREQUAL "")
 endif()
 
 # Enable compile_commands.json by default for instant VS Code clangd zero-config.
-if(NOT DEFINED CMAKE_EXPORT_COMPILE_COMMANDS)
+# Note: CMakeGenericSystem.cmake pre-populates the cache entry as "" when unset.
+if("${CMAKE_EXPORT_COMPILE_COMMANDS}" STREQUAL "")
   set(CMAKE_EXPORT_COMPILE_COMMANDS ON CACHE BOOL
     "Export compile_commands.json by default for DinoForgeOS VS Code clangd" FORCE)
+  set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 endif()
 
 # Resolve DinoForgeOS sysroot (native on-device default: /sdk/sysroot).
@@ -63,8 +65,6 @@ set(CMAKE_SHARED_LIBRARY_PREFIX "lib")
 set(CMAKE_SHARED_LIBRARY_SUFFIX ".so")
 set(CMAKE_SHARED_MODULE_PREFIX "lib")
 set(CMAKE_SHARED_MODULE_SUFFIX ".so")
-set(CMAKE_IMPORT_LIBRARY_PREFIX "lib")
-set(CMAKE_IMPORT_LIBRARY_SUFFIX ".so")
 
 set(CMAKE_FIND_LIBRARY_PREFIXES "lib")
 set(CMAKE_FIND_LIBRARY_SUFFIXES ".so" ".a")
@@ -129,29 +129,47 @@ list(APPEND CMAKE_SYSTEM_PROGRAM_PATH "/bin" "/sdk/bin" "/usr/bin")
 
 # Compiler & linker flags:
 # - -fPIC for PIE/DSO compatibility with ld-dino ASLR
+# - -ftls-model=initial-exec for ld-dino static TLS layout
 # - -Wl,--pack-dyn-relocs=relr for compact DT_RELR tables loaded by ld-dino
 # - -Wl,-z,relro,-z,now for Full RELRO + -Wl,-z,noexecstack for strict W^X
-# - /sdk/sysroot/include and -ldino for DinoForgeOS runtime & syscalls
+# - /sdk/sysroot/include and optional libdino linkage
 set(_DINOFORGE_PLATFORM_COMPILE_FLAGS
-  "-fPIC -D__dinoforge__ -D__DINOFORGE_OS__ -isystem ${DINOFORGE_SYSROOT}/include -isystem /sdk/libdino/include -isystem /sdk/cpp/include"
+  "-fPIC -ftls-model=initial-exec -D__dinoforge__ -D__DINOFORGE_OS__ -isystem ${DINOFORGE_SYSROOT}/include"
 )
+if(EXISTS "/sdk/libdino/include")
+  string(APPEND _DINOFORGE_PLATFORM_COMPILE_FLAGS " -isystem /sdk/libdino/include")
+endif()
+if(EXISTS "/sdk/cpp/include")
+  string(APPEND _DINOFORGE_PLATFORM_COMPILE_FLAGS " -isystem /sdk/cpp/include")
+endif()
 
 set(_DINOFORGE_PLATFORM_LINK_FLAGS
-  "-fuse-ld=lld -Wl,--pack-dyn-relocs=relr -Wl,-z,relro,-z,now -Wl,-z,noexecstack -Wl,--gc-sections -L${DINOFORGE_SYSROOT}/lib"
+  "-fuse-ld=lld -Wl,--pack-dyn-relocs=relr -Wl,-z,relro,-z,now -Wl,-z,noexecstack -Wl,--gc-sections -Wl,-rpath,/lib -L${DINOFORGE_SYSROOT}/lib"
 )
+if(EXISTS "/lib/libc.so")
+  string(APPEND _DINOFORGE_PLATFORM_LINK_FLAGS " -L/lib")
+endif()
 
 string(APPEND CMAKE_C_FLAGS_INIT " ${_DINOFORGE_PLATFORM_COMPILE_FLAGS}")
-string(APPEND CMAKE_CXX_FLAGS_INIT " ${_DINOFORGE_PLATFORM_COMPILE_FLAGS} -stdlib=libc++")
+string(APPEND CMAKE_CXX_FLAGS_INIT " -stdlib=libc++ -D_LIBCPP_HAS_MUSL_LIBC -isystem ${DINOFORGE_SYSROOT}/include/c++/v1 -isystem /lib/clang/21/include ${_DINOFORGE_PLATFORM_COMPILE_FLAGS}")
 string(APPEND CMAKE_EXE_LINKER_FLAGS_INIT " ${_DINOFORGE_PLATFORM_LINK_FLAGS} -Wl,--as-needed")
 string(APPEND CMAKE_SHARED_LINKER_FLAGS_INIT " ${_DINOFORGE_PLATFORM_LINK_FLAGS}")
 string(APPEND CMAKE_MODULE_LINKER_FLAGS_INIT " ${_DINOFORGE_PLATFORM_LINK_FLAGS}")
 
-# Link libdino (and libc++ stack for C++) automatically on DinoForgeOS targets.
-set(CMAKE_C_STANDARD_LIBRARIES_INIT "-ldino")
-set(CMAKE_CXX_STANDARD_LIBRARIES_INIT "-lc++ -lc++abi -lunwind -ldino")
+# Link libdino if present (alongside libc++ stack for C++) on DinoForgeOS targets.
+if(EXISTS "${DINOFORGE_SYSROOT}/lib/libdino.a" OR EXISTS "/sdk/lib/libdino.a")
+  set(CMAKE_C_STANDARD_LIBRARIES_INIT "-ldino")
+  set(CMAKE_CXX_STANDARD_LIBRARIES_INIT "-lc++ -lc++abi -lunwind -ldino")
+else()
+  set(CMAKE_C_STANDARD_LIBRARIES_INIT "")
+  set(CMAKE_CXX_STANDARD_LIBRARIES_INIT "-lc++ -lc++abi -lunwind")
+endif()
 
 # Shared library support & RPATH capability declarations (only in project mode).
 if(NOT DEFINED CMAKE_SCRIPT_MODE_FILE)
   set_property(GLOBAL PROPERTY TARGET_SUPPORTS_SHARED_LIBS TRUE)
+  if(NOT DEFINED CMAKE_CXX_SCAN_FOR_MODULES AND NOT EXISTS "/bin/clang-scan-deps")
+    set(CMAKE_CXX_SCAN_FOR_MODULES OFF CACHE BOOL "Disable C++ module scanning without clang-scan-deps")
+  endif()
   include(Platform/UnixPaths OPTIONAL)
 endif()

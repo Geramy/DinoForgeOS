@@ -11,6 +11,7 @@ crate-type = ["rlib", "staticlib", "cdylib"]
 [features]
 default = ["std"]
 std = []
+libc-runtime = []
 
 [dependencies]
 

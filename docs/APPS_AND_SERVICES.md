@@ -93,10 +93,11 @@ cargo run -p xtask -- build --profile nintendo-switch-1
 
 ### 4. Extracting & Using the Release SDK Tarball
 ```bash
-tar -xzf dinoforge-sdk-linux-x86_64-v0.1.0.tar.gz
-cd dinoforge-sdk-v0.1.0
+tar -xzf dinoforge-sdk-linux-x86_64-v0.2.0.tar.gz
+cd dinoforge-sdk-linux-x86_64-v0.2.0
 ./bin/loomc --list-targets
 ./bin/loomc --target gm20b --input loom/dinoforge.loom --out ./out --inspect
+./bin/dinopkg --help
 ```
 
 ---
@@ -358,7 +359,7 @@ max_vmo_mib = 16
 ```
 
 ### Minimal IPC Daemon (`/services/healthd`)
-Modeled directly after [`user/bin/src/bin/userd.rs`](../user/bin/src/bin/userd.rs):
+Modeled directly after [`user/bin/src/bin/userd/main.rs`](../user/bin/src/bin/userd/main.rs):
 
 ```rust
 #![no_std]

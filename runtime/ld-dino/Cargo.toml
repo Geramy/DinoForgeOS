@@ -5,6 +5,21 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "High-performance #![no_std] ELF64 dynamic linker for DinoForgeOS with DT_RELR, 64-bit GNU Bloom hash, zero-copy shared VMO segments, and eager W^X RELRO"
 
-[dependencies]
-
 [workspace]
+
+[dependencies]
+kernel-crypto-pki = { path = "../../dinoforge/kernel/crypto-pki" }
+runtime-abi = { path = "../../dinoforge/runtime/abi" }
+runtime-syslib = { path = "../syslib" }
+sha2 = { version = "0.10", default-features = false }
+
+[[bin]]
+name = "ld-dino"
+path = "src/bin/ld_dino.rs"
+test = false
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"

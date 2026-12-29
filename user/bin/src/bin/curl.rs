@@ -67,13 +67,35 @@ fn parse_target<'a>(target: &'a str, explicit_port: Option<u16>) -> (&'a str, u1
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
     let mut out = Console;
-    let mut arg_buf = [0u8; 160];
+    let mut arg_buf = [0u8; 512];
     let alen = proc::get_args(&mut arg_buf);
-    let args = core::str::from_utf8(&arg_buf[..alen]).unwrap_or("").trim();
-    let mut parts = args.split_whitespace();
-
-    let raw_target = parts.next().unwrap_or("10.0.2.2");
-    let explicit_port = parts.next().and_then(|s| s.parse::<u16>().ok());
+    let raw = core::str::from_utf8(&arg_buf[..alen.min(arg_buf.len())]).unwrap_or("");
+    let mut tokens = [""; 4];
+    let mut ntok = 0usize;
+    if raw.contains('\0') {
+        for tok in raw.split('\0').filter(|s| !s.is_empty()) {
+            if ntok < tokens.len() {
+                tokens[ntok] = tok;
+                ntok += 1;
+            }
+        }
+    } else {
+        for tok in raw.trim().split_whitespace() {
+            if ntok < tokens.len() {
+                tokens[ntok] = tok;
+                ntok += 1;
+            }
+        }
+    }
+    let start = if ntok > 0 && (tokens[0] == "curl" || tokens[0].ends_with("/curl")) {
+        1
+    } else {
+        0
+    };
+    let raw_target = tokens[start..ntok].first().copied().unwrap_or("10.0.2.2");
+    let explicit_port = tokens[start..ntok]
+        .get(1)
+        .and_then(|s| s.parse::<u16>().ok());
     let (host, port, path) = parse_target(raw_target, explicit_port);
 
     let dst_ip = if let Some(ip) = parse_ipv4(host) {

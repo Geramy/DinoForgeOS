@@ -18,8 +18,8 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Install Clang / LLD
-        run: sudo apt-get update && sudo apt-get install -y clang lld
+      - name: Install Clang / LLD & System Libraries
+        run: sudo apt-get update && sudo apt-get install -y clang lld libssl-dev libsqlite3-dev libzstd-dev pkg-config
 
       - name: Install Rust nightly toolchain
         uses: dtolnay/rust-toolchain@master
@@ -51,11 +51,23 @@ jobs:
           cargo test --manifest-path runtime/service-mgr/Cargo.toml
           cargo test --manifest-path runtime/syslib/Cargo.toml
           cargo test --manifest-path runtime/ld-dino/Cargo.toml
+          cargo test --manifest-path user/dinocfgc/Cargo.toml
           cargo test --manifest-path ports/firefox/webrender-loom/Cargo.toml
           cargo build --manifest-path ports/firefox/webrender-loom/Cargo.toml
           cargo test --manifest-path ports/vscode/host/Cargo.toml
           cargo test --manifest-path ports/python/dinoforge-loom-py/Cargo.toml
           cargo build --manifest-path ports/python/dinoforge-loom-py/Cargo.toml
+
+      - name: Run DinoPkg 7-crate test suite (-D warnings)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          for crate in core verifier hub client cli admin oracle; do
+            cargo test --manifest-path "services/dinopkg/${crate}/Cargo.toml"
+          done
+
+      - name: Run CI ESP/SysConfig/Daemon signing script unit tests
+        run: python3 -m unittest discover -s scripts/tests -p 'test_*.py' -v
 
       - name: Compile and run C/C++20 & Python tests (libdino, window handle, Firefox-on-Loom, CMake libuv, Python Loom FFI, LLVM/Clang)
         run: |
@@ -110,8 +122,8 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Install Clang / LLD
-        run: sudo apt-get update && sudo apt-get install -y clang lld
+      - name: Install Clang / LLD & System Libraries
+        run: sudo apt-get update && sudo apt-get install -y clang lld libssl-dev libsqlite3-dev libzstd-dev pkg-config
 
       - name: Install Rust nightly toolchain
         uses: dtolnay/rust-toolchain@master
@@ -124,3 +136,76 @@ jobs:
 
       - name: Build ${{ matrix.profile }} kernel & OS ESP
         run: cargo run -p xtask -- build --profile "${{ matrix.profile }}"
+
+  pki-hygiene:
+    name: 5-Tier PKI & Certificate Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Rust toolchain for xtask PKI tests
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly
+
+      - name: Verify zero private keys and valid 5-tier PKI chain + OIDs
+        run: |
+          set -euo pipefail
+          for dir in config/certs dinoforge/config/certs; do
+            if [ ! -d "$dir" ]; then
+              echo "::error::Missing public certs directory $dir"
+              exit 1
+            fi
+            if find "$dir" -type f \( -name '*.key' -o -name '*.p12' -o -name '*.pfx' -o -name '*.pem' \) | grep -q .; then
+              echo "::error::Private key or disallowed key file found in $dir"
+              exit 1
+            fi
+            if grep -rn "PRIVATE KEY" "$dir" >/dev/null 2>&1; then
+              echo "::error::PRIVATE KEY block found in $dir"
+              exit 1
+            fi
+            openssl verify -CAfile "${dir}/dinoforge-root-ca.crt" \
+              "${dir}/dinoforge-tier0-kernel-ca.crt" \
+              "${dir}/dinoforge-tier1-driver-ca.crt" \
+              "${dir}/dinoforge-tier2-system-ca.crt" \
+              "${dir}/dinoforge-tier3-pkg-ca.crt" \
+              "${dir}/dinoforge-tier4-tls-ca.crt"
+            for spec in \
+              "0:dinoforge-tier0-kernel-ca.crt" \
+              "1:dinoforge-tier1-driver-ca.crt" \
+              "2:dinoforge-tier2-system-ca.crt" \
+              "3:dinoforge-tier3-pkg-ca.crt" \
+              "4:dinoforge-tier4-tls-ca.crt"
+            do
+              tier="${spec%%:*}"
+              file="${spec#*:}"
+              oid="1.3.6.1.4.1.61337.1.${tier}"
+              if ! openssl x509 -in "${dir}/${file}" -noout -text | grep -qF "$oid"; then
+                echo "::error::${dir}/${file} missing expected Tier OID ${oid}"
+                exit 1
+              fi
+            done
+          done
+
+      - name: Verify combined CA bundle, xtask tests & AGENTS.md hygiene audit (-D warnings)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          set -euo pipefail
+          CA_BUNDLE="runtime/sdk/sysroot/etc/ssl/certs/ca-certificates.crt"
+          if [ -f "$CA_BUNDLE" ]; then
+            if grep -q "PRIVATE KEY" "$CA_BUNDLE"; then
+              echo "::error::PRIVATE KEY material found in $CA_BUNDLE"
+              exit 1
+            fi
+            count=$(grep -c "BEGIN CERTIFICATE" "$CA_BUNDLE" || true)
+            if [ "$count" -lt 50 ]; then
+              echo "::error::Combined CA bundle $CA_BUNDLE has too few certs ($count)"
+              exit 1
+            fi
+            echo "[pki] Combined CA bundle verified ($count certs)."
+          fi
+          cargo test -p xtask
+          cargo run -p xtask -- audit-hygiene --strict

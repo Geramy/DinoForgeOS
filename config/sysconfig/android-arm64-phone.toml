@@ -1,0 +1,77 @@
+# Auto-generated /etc/dinoforge/sysconfig.toml by `forge/codegen`
+# Machine: android-arm64-phone (arch=aarch64, form_factor=auto, cores=8, page_size=4096B, target_ram=4096 MiB)
+
+[meta]
+machine_id = "android-arm64-phone"
+form_factor = "auto"
+abi_version = 1
+generation = 1
+flags = 1
+target_ram_bytes = 4294967296
+min_ram_bytes = 2147483648
+estimated_ram_bytes = 520978432
+payload_sha256 = "2e80100ec826a4b38183fd0cd7aca637b9e1109c3699279944a772772a9f48a8"
+
+[net]
+max_sockets = 256
+tcp_rx_buf_bytes = 262144
+tcp_tx_buf_bytes = 65536
+rx_batch_limit = 128
+ooo_seg_limit = 64
+udp_rx_buf_bytes = 65536
+arp_cache_entries = 256
+dns_cache_entries = 256
+vpp_ring_slots = 512
+vpp_enabled = true
+tcp_ecn_enabled = true
+
+[mm]
+mmap_min_addr = 65536
+zram_enabled = true
+zram_max_pct = 40
+swap_batch_kb = 128
+user_stack_kb = 1024
+kernel_stack_kb = 32
+max_vmo_count = 8192
+reclaim_watermark_pct = 15
+dirty_ratio_pct = 20
+page_alloc_reserve_kb = 32768
+hugepages_enabled = true
+oom_kill_enabled = true
+
+[sched]
+grace_window_ns = 3000000
+max_threads = 512
+max_tasks = 256
+timeslice_us = 8000
+min_granularity_us = 1000
+wakeup_latency_us = 2000
+runqueue_depth_limit = 512
+rt_bandwidth_pct = 80
+preempt_enabled = true
+idle_halt_enabled = true
+
+[fs]
+max_open_fds = 2048
+dcache_entries = 8192
+page_cache_mb = 256
+inode_cache_entries = 4096
+journal_buffer_kb = 2048
+readahead_kb = 256
+max_mounts = 64
+fbe_required = true
+aead_verify_reads = true
+
+[security]
+enforce_wx = true
+enforce_sandbox_consent = true
+enforce_iommu = true
+allow_unsigned_blob = false
+enforce_kaslr = true
+enforce_smep_smap_pan = true
+enforce_fbe_vault_zeroize = true
+enforce_measured_boot = true
+kptr_restrict = true
+dmesg_restrict = true
+min_aslr_entropy_bits = 32
+max_pending_consents = 64

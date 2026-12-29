@@ -1,0 +1,24 @@
+[package]
+name = "dinopkg-client"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "On-device DinoForgeOS dino pkg client: immutable content-addressed /store/, <100ms atomic rollback, dual-sig + Merkle verification, install-time loomc GPU specialization, PendingConsentQueue, dino publish, and zero-copy dino env"
+
+[workspace]
+
+[[bin]]
+name = "dino"
+path = "src/bin/dino.rs"
+
+[dependencies]
+base64 = "0.22"
+blake3 = "1"
+dinopkg-core = { path = "../core" }
+hex = "0.4"
+runtime-loom-compiler = { path = "../../../runtime/loom-compiler" }
+semver = { version = "1", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+toml = "0.8"

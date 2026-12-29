@@ -1,0 +1,77 @@
+# Auto-generated /etc/dinoforge/sysconfig.toml by `forge/codegen`
+# Machine: moto-edge70-fusion (arch=aarch64, form_factor=phone, cores=8, page_size=4096B, target_ram=8192 MiB)
+
+[meta]
+machine_id = "moto-edge70-fusion"
+form_factor = "phone"
+abi_version = 1
+generation = 1
+flags = 1
+target_ram_bytes = 8589934592
+min_ram_bytes = 4294967296
+estimated_ram_bytes = 1192820736
+payload_sha256 = "0609231cbdf38664d958da1334efad43c715852e683e4a756d3f6158fdca996a"
+
+[net]
+max_sockets = 512
+tcp_rx_buf_bytes = 262144
+tcp_tx_buf_bytes = 131072
+rx_batch_limit = 128
+ooo_seg_limit = 128
+udp_rx_buf_bytes = 131072
+arp_cache_entries = 512
+dns_cache_entries = 256
+vpp_ring_slots = 1024
+vpp_enabled = true
+tcp_ecn_enabled = true
+
+[mm]
+mmap_min_addr = 65536
+zram_enabled = true
+zram_max_pct = 35
+swap_batch_kb = 256
+user_stack_kb = 2048
+kernel_stack_kb = 48
+max_vmo_count = 16384
+reclaim_watermark_pct = 12
+dirty_ratio_pct = 20
+page_alloc_reserve_kb = 65536
+hugepages_enabled = true
+oom_kill_enabled = true
+
+[sched]
+grace_window_ns = 2000000
+max_threads = 1024
+max_tasks = 512
+timeslice_us = 6000
+min_granularity_us = 750
+wakeup_latency_us = 1500
+runqueue_depth_limit = 512
+rt_bandwidth_pct = 85
+preempt_enabled = true
+idle_halt_enabled = true
+
+[fs]
+max_open_fds = 4096
+dcache_entries = 16384
+page_cache_mb = 512
+inode_cache_entries = 8192
+journal_buffer_kb = 4096
+readahead_kb = 512
+max_mounts = 128
+fbe_required = true
+aead_verify_reads = true
+
+[security]
+enforce_wx = true
+enforce_sandbox_consent = true
+enforce_iommu = true
+allow_unsigned_blob = false
+enforce_kaslr = true
+enforce_smep_smap_pan = true
+enforce_fbe_vault_zeroize = true
+enforce_measured_boot = true
+kptr_restrict = true
+dmesg_restrict = true
+min_aslr_entropy_bits = 32
+max_pending_consents = 64

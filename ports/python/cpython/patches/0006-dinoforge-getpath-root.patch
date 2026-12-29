@@ -1,0 +1,26 @@
+From: DinoForgeOS Engineering <dev@dinoforge.os>
+Subject: [PATCH 6/6] Modules/getpath.py: include "/" root in search_up()
+
+When CPython is installed at `/bin/python3` (`--prefix=/`), `dirname("/bin")` returns `""`,
+causing `search_up()` to exit before checking `"/lib/python313.zip"` and
+`"/lib/python3.13/lib-dynload"`. Stepping `"" -> "/"` once when `prefix.startswith("/")`
+ensures `prefix` and `exec_prefix` resolve cleanly to `"/"` with zero warnings.
+
+diff --git a/Modules/getpath.py b/Modules/getpath.py
+index 1f1bfcb..061e9c0 100644
+--- a/Modules/getpath.py
++++ b/Modules/getpath.py
+@@ -211,7 +211,12 @@ def search_up(prefix, *landmarks, test=isfile):
+     while prefix:
+         if any(test(joinpath(prefix, f)) for f in landmarks):
+             return prefix
+-        prefix = dirname(prefix)
++        parent = dirname(prefix)
++        if not parent and prefix.startswith('/'):
++            if prefix == '/':
++                break
++            parent = '/'
++        prefix = parent
+ 
+ 
+ # ******************************************************************************

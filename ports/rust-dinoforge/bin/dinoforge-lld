@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PORT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+REPO_ROOT="$(cd "${PORT_ROOT}/../.." && pwd)"
+
+ARCH="${DINOFORGE_ARCH:-}"
+if [[ "${1:-}" == "--arch" ]]; then
+    ARCH="$2"
+    shift 2
+fi
+
+if [[ -z "${ARCH}" ]]; then
+    case "$(basename "$0")" in
+        *-aarch64) ARCH="aarch64" ;;
+        *-x86_64)  ARCH="x86_64" ;;
+        *)
+            echo "ERROR: dinoforge-lld requires --arch <aarch64|x86_64> or DINOFORGE_ARCH" >&2
+            exit 1
+            ;;
+    esac
+fi
+
+C_SYSROOT="${DINOFORGE_C_SYSROOT:-${REPO_ROOT}/runtime/sdk/sysroot/${ARCH}}"
+C_LIB="${C_SYSROOT}/lib"
+
+LLD_BIN="${DINOFORGE_LD_LLD:-/opt/homebrew/bin/ld.lld}"
+if [[ ! -x "${LLD_BIN}" ]]; then
+    LLD_BIN="/opt/homebrew/opt/llvm@21/bin/ld.lld"
+fi
+if [[ ! -x "${LLD_BIN}" ]]; then
+    LLD_BIN="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/rust-lld"
+fi
+
+# Strip optional `-flavor gnu` if rustc passed it for lld
+if [[ "${1:-}" == "-flavor" && "${2:-}" == "gnu" ]]; then
+    shift 2
+fi
+
+is_shared=0
+is_static=0
+has_dyn_linker=0
+has_crt=0
+args=()
+for arg in "$@"; do
+    case "${arg}" in
+        -shared|--shared)
+            is_shared=1
+            args+=("${arg}")
+            ;;
+        -static|-Bstatic)
+            is_static=1
+            args+=("${arg}")
+            ;;
+        -Bdynamic)
+            is_static=0
+            args+=("${arg}")
+            ;;
+        --dynamic-linker=*|-dynamic-linker=*)
+            has_dyn_linker=1
+            args+=("${arg}")
+            ;;
+        *Scrt1.o|*crt1.o|*rcrt1.o|*crti.o)
+            has_crt=1
+            args+=("${arg}")
+            ;;
+        *)
+            args+=("${arg}")
+            ;;
+    esac
+done
+
+pre_args=("-L" "${C_LIB}")
+post_args=()
+
+if [[ ${is_shared} -eq 1 ]]; then
+    pre_args+=("-rpath" "/lib")
+    post_args+=("${C_LIB}/ld-dino.so" "${C_LIB}/libclang_rt.builtins.a")
+    if [[ ${has_crt} -eq 0 ]]; then
+        pre_args+=("${C_LIB}/crti.o" "${C_LIB}/crtbeginS.o")
+        post_args+=("${C_LIB}/crtendS.o" "${C_LIB}/crtn.o")
+    fi
+elif [[ ${is_static} -eq 1 ]]; then
+    # Filter out any --dynamic-linker when linking statically
+    filtered=()
+    skip_next=0
+    for a in "${args[@]}"; do
+        if [[ ${skip_next} -eq 1 ]]; then
+            skip_next=0
+            continue
+        fi
+        case "${a}" in
+            --dynamic-linker=*|-dynamic-linker=*) continue ;;
+            --dynamic-linker|-dynamic-linker) skip_next=1; continue ;;
+            *) filtered+=("${a}") ;;
+        esac
+    done
+    args=("${filtered[@]}")
+    post_args+=("${C_LIB}/libclang_rt.builtins.a")
+    if [[ ${has_crt} -eq 0 ]]; then
+        pre_args+=("${C_LIB}/crti.o" "${C_LIB}/rcrt1.o" "${C_LIB}/crtbeginS.o")
+        post_args+=("${C_LIB}/crtendS.o" "${C_LIB}/crtn.o")
+    fi
+else
+    if [[ ${has_dyn_linker} -eq 0 ]]; then
+        pre_args+=("--dynamic-linker=/lib/ld-dino.so")
+    fi
+    pre_args+=("-rpath" "/lib")
+    post_args+=("${C_LIB}/ld-dino.so" "${C_LIB}/libclang_rt.builtins.a")
+    if [[ ${has_crt} -eq 0 ]]; then
+        pre_args+=("${C_LIB}/crti.o" "${C_LIB}/Scrt1.o" "${C_LIB}/crtbeginS.o")
+        post_args+=("${C_LIB}/crtendS.o" "${C_LIB}/crtn.o")
+    fi
+fi
+
+out_file=""
+expect_out=0
+for arg in "${args[@]}"; do
+    if [[ ${expect_out} -eq 1 ]]; then
+        out_file="${arg}"
+        expect_out=0
+        continue
+    fi
+    case "${arg}" in
+        -o) expect_out=1 ;;
+        -o*) out_file="${arg#-o}" ;;
+    esac
+done
+
+if [[ "$(basename "${LLD_BIN}")" == "rust-lld" ]]; then
+    "${LLD_BIN}" -flavor gnu "${pre_args[@]}" "${args[@]}" "${post_args[@]}"
+else
+    "${LLD_BIN}" "${pre_args[@]}" "${args[@]}" "${post_args[@]}"
+fi
+
+SCHED_FINALIZE="${DINOFORGE_SCHED_FINALIZE:-${REPO_ROOT}/target/36u5-work/bin/dinoforge-sched-finalize}"
+if [[ -n "${out_file}" && -f "${out_file}" && -x "${SCHED_FINALIZE}" ]]; then
+    "${SCHED_FINALIZE}" "${out_file}"
+fi

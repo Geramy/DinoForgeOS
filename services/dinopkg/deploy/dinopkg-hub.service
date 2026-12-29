@@ -1,0 +1,48 @@
+[Unit]
+Description=DinoForgeOS Package Registry & Transparency Hub (dinopkg-hub)
+Documentation=https://github.com/DinoForgeOS/DinoForgeOS
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dinopkg
+Group=dinopkg
+WorkingDirectory=/var/lib/dinopkg-hub
+EnvironmentFile=/etc/dinopkg-hub/hub.env
+ExecStart=/usr/local/bin/dinopkg-hub --listen ${DINOPKG_HUB_BIND} --data-dir ${DINOPKG_HUB_DATA_DIR} --origin ${DINOPKG_HUB_ORIGIN} --max-body-bytes ${DINOPKG_HUB_MAX_BODY_BYTES} --pki-dir ${DINOPKG_HUB_PKI_DIR}
+ExecStartPost=/bin/sh -c 'for i in 1 2 3 4 5 6 7 8 9 10; do if [ -e "${DINOPKG_HUB_DATA_DIR}/dinopkg-hub.db" ]; then chmod 0660 "${DINOPKG_HUB_DATA_DIR}/dinopkg-hub.db"*; exit 0; fi; sleep 0.2; done'
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+UMask=0007
+LimitNOFILE=65536
+
+# Systemd sandboxing & privilege hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/dinopkg-hub
+ReadOnlyPaths=/etc/dinopkg-hub
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

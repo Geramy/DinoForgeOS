@@ -66,11 +66,12 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
   exit 0
 fi
 
-# 1. Copy native Rust/C-ABI Loom compute bridge into CPython tree
+# 1. Copy native Rust/C-ABI Loom compute bridge + CPython C-extension into CPython tree
 mkdir -p "${CPYTHON_DIR}/Modules/_dinoforge_loom"
 cp -R "${PORT_ROOT}/dinoforge-loom-py/Cargo.toml" \
       "${PORT_ROOT}/dinoforge-loom-py/include" \
       "${PORT_ROOT}/dinoforge-loom-py/src" \
+      "${CPYTHON_PORT_DIR}/modules/_dinoforge_loom.c" \
       "${CPYTHON_DIR}/Modules/_dinoforge_loom/"
 
 # 2. Install `dinoforge` stdlib package (`import dinoforge.loom`) into Lib/
@@ -89,9 +90,4 @@ done
 
 echo "[dinoforge-python] Overlay complete."
 echo "[dinoforge-python] Next steps:"
-echo "  1. cd ${CPYTHON_DIR} && autoreconf -i"
-echo "  2. ./configure --host=${TARGET_TRIPLE} --build=\$(./config.guess) \\"
-echo "       --with-build-python=\$(command -v python3) \\"
-echo "       CC=\"clang --target=${TARGET_TRIPLE}\" \\"
-echo "       LDFLAGS=\"-Wl,--pack-dyn-relocs=relr -Wl,--hash-style=gnu\""
-echo "  3. make -j\$(nproc)"
+echo "  ./ports/python/cpython/scripts/build-cpython.sh --arch ${ARCH}"

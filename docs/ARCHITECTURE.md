@@ -56,11 +56,12 @@ target/forge/<profile>/kernel_image  (generated thin bin: _start -> kernel_core:
 
 - **`forge/probe`:** Host hardware discovery for Linux (PCIe sysfs/ECAM + ACPI) and macOS/Apple Silicon (`ioreg` ADT + PCIe), plus cache management (`cache.rs`) and TOML manifest generation (`manifest_gen.rs`).
 - **`forge/manifest`:** Strongly-typed schema (`schema_version = 1`) describing `[machine]` (including `form_factor`), `[cpu]`, `[cpu.topology]`, `[memory]`, `[boot]`, `[pcie]`, and `[[drivers.fixed]]`.
-- **`forge/codegen`:** Uses a compile-time `EmitterChain` (`src/emitters/{accel,audio_power,display_cam,net_hid_sec,storage}.rs`) to populate `MachineEmitPlan` and generate:
+- **`forge/codegen`:** Uses a compile-time `EmitterChain` (`src/emitters/{accel,audio_power,boot,display_cam,net_hid_sec,storage}.rs`) to populate `MachineEmitPlan` and generate:
   - `machine_cfg`: concrete type aliases, probed BAR/IRQ/BDF constants, `MachineDevices` struct, and direct `bind_*_mmio()` hooks.
+  - `boot_cfg`: `#![no_std]` `BOOT_CFG: BootStageConfig` and `RAM_PROFILES: &[RamProfile]` emitted strictly for the active target manifest (consumed by `DinoBoot` `boot/stage-core` and `boot/boards/*`).
   - `kernel_image`: minimal entry crate invoking `kernel_core::boot_main`.
-  - `/config/users.toml` and `/config/devices.toml` (including resolved `form_factor`, never hardcoding personal usernames).
-- **`forge/builder`:** Orchestrates UEFI stub compilation, specialized kernel compilation, Ring-3 userspace & BinFS packing (`userspace_build.rs`), ahead-of-time Loom GPU/NPU shader compilation, UEFI ESP staging (`esp_stage.rs`), Android `boot.img` v4 packing (`android_bootimg.rs`), and Hekate/L4T ARM64 `Image` packing (`boot_images.rs`).
+  - `/config/users.toml`, `/config/devices.toml` (including resolved `form_factor`, never hardcoding personal usernames), and `/etc/dinoforge/sysconfig.toml`.
+- **`forge/builder`:** Orchestrates UEFI stub compilation, specialized kernel compilation, Ring-3 userspace & BinFS packing (`userspace_build.rs`), ahead-of-time Loom GPU/NPU shader compilation, UEFI ESP + `SYSCONFIG.BIN` staging (`esp_stage.rs`), standalone Switch 1 BPMP `payload.bin` + SD bundling (`switch1_payload.rs`), and Android `boot.img` v4 packing with executable `android_abl_arm64` `ARMd` stub (`boot_images.rs`, `android_bootimg.rs`).
 - **Installer UI (`installer/ui/`):** Optional Subiquity-style desktop frontend driving the headless `forge` engine over a typed local API (`forge/api`), while `xtask`, CI, and `/efi/reforge` invoke `forge` directly.
 
 ---
@@ -81,6 +82,12 @@ All shared engine logic lives in `kernel/driver-kit/src/*_crtp.rs`. Real-silicon
 - **PCIe ReBAR & USB4/TB5 (`drivers/bus/pci`, `drivers/bus/usb4`, `drivers/bus/iommu`):** Sparse 64-bit max-ReBAR aperture reservation so BAR resizing happens in-place without tearing down sibling devices, plus native USB4 v1/v2 & Thunderbolt 4/5 PCIe tunneling (80–120 Gbps hotplug eGPUs/NVMe) behind `AMD-Vi`, `ARM SMMUv3`, or `Apple DART`.
 - **Storage (`drivers/storage/nvme`, `virtio-blk`):** Standard PCIe NVMe, Apple ANS2 (RTKit v12 NVMMU), UFS 4.0 (MCQ + ICE), and Tegra210 SDMMC.
 - **Display, Audio, Camera, Power, Input, Security:** Real-silicon leaves across AMD (`amd_dcn35`, `amd_acp_v6`, `amd_smu_ec`, `amd-psp`), Apple (`apple_dcp`, `apple_mca`, `apple_isp`, `apple_smc`, `apple_spi`, `apple-sep`), Qualcomm (`qcom_mdss`, `qcom_lpass`, `qcom_spectra`, `qcom_pmic`, `qcom-modem`), NVIDIA Tegra (`tegra_dc`, `tegra_alc5639`, `tegra_switch_pmic`, `joycon`), plus universal USB UVC, Intel HDA, Wacom S-Pen, Goodix FP, NXP NCI NFC/eSE, and TPM 2.0 CRB.
+
+### Zero-Copy Direct-DMA I/O & POSIX Integration (`zc_dma_crtp` + `musl`)
+- **Shared CRTP Engine (`ZeroCopyDmaChannel<Hw>` / `ZeroCopyBlockChannel` in `kernel/driver-kit/src/zc_dma_crtp/`):** All I/O drivers (NICs, NVMe, VirtIO-Blk, DinoFS `VmoMapFile`, Audio, Camera, USB4/TB5, GPU/NPU P2P) share a single zero-`dyn` IOMMU-mapped DMA descriptor ring engine—eliminating intermediate kernel bounce buffers and byte-copy loops across `read`/`write`/`send`/`recv`/`sendfile`.
+- **RX Header-Data Split (HDS) Page-Flip & TX COW-Pin:** Incoming RX/block payloads land directly into pre-zeroed 4 KiB IOMMU-mapped frames and swap cleanly into user process page tables via PTE remap (with HDS header/payload split on NIC rings). Outgoing TX/write operations (`submit_tx_cow_pin`) mark user VMO pages read-only (COW) in-place, DMA directly from user physical frames, and lazily copy-on-write only if userspace mutates a page before completion reclaim.
+- **Direct IRQ Wakeups & Soonest-Release Core Targeting:** Hardware interrupts (`MSI-X`, `GICv3`, `Apple AIC`) invoke zero-`dyn` `IrqWakeSink` / `ZcIrqWakeSink` (`on_irq_targeted`) with zero busy-spin polling, consulting per-CPU `PreemptControlPage` release windows to steer woken tasks to the soonest-releasing core.
+- **POSIX Zero-Copy Fast Path (`DF_SYS_SENDFILE = 136` & `musl` 4 KiB Slabs):** `runtime/abi` (`SyscallNr::FsSendFile = 136`) and `kernel/core` (`syscall/fs/sendfile.rs`) transfer aligned file-to-socket and file-to-file payloads up to `DF_ZC_MAX_CHUNK` (4 MiB) via `ZeroCopyDmaChannel` (with clean unaligned head/tail fallback), while `ports/musl` aligns `>= 4 KiB` `malloc`/`realloc`/`calloc` and stdio buffers to 4 KiB page boundaries so standard POSIX software rides direct DMA transparently.
 
 ---
 

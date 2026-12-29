@@ -48,19 +48,19 @@ path = "src/bin/curl.rs"
 
 [[bin]]
 name = "userd"
-path = "src/bin/userd.rs"
+path = "src/bin/userd/main.rs"
 
 [[bin]]
 name = "sessiond"
-path = "src/bin/sessiond.rs"
+path = "src/bin/sessiond/main.rs"
 
 [[bin]]
 name = "serviced"
-path = "src/bin/serviced.rs"
+path = "src/bin/serviced/main.rs"
 
 [[bin]]
 name = "svctl"
-path = "src/bin/svctl.rs"
+path = "src/bin/svctl/main.rs"
 
 [[bin]]
 name = "demo-app"

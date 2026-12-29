@@ -13,13 +13,14 @@ use runtime_abi::syscall::{
     ICON_KEYBOARD, LoomGfxCmd,
 };
 
-pub(crate) const TABLET_RAIL_APPS: [ShellApp; 7] = [
+pub(crate) const TABLET_RAIL_APPS: [ShellApp; 8] = [
     ShellApp::Browser,
     ShellApp::Nearby,
     ShellApp::Terminal,
     ShellApp::Monitor,
     ShellApp::Messages,
     ShellApp::Camera,
+    ShellApp::Store,
     ShellApp::Settings,
 ];
 

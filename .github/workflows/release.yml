@@ -37,8 +37,8 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Install Clang, LLD, and Zip
-        run: sudo apt-get update && sudo apt-get install -y clang lld zip
+      - name: Install Clang, LLD, Zip, and System Libraries
+        run: sudo apt-get update && sudo apt-get install -y clang lld zip libssl-dev libsqlite3-dev libzstd-dev pkg-config
 
       - name: Install Rust nightly toolchain
         uses: dtolnay/rust-toolchain@master
@@ -51,6 +51,35 @@ jobs:
 
       - name: Build ${{ matrix.profile }}
         run: cargo run -p xtask -- build --profile "${{ matrix.profile }}"
+
+      - name: Sign in-ESP KERNEL.ELF + KERNEL.SIG, SYSCONFIG.BIN & core daemons via Remote SSH Oracle
+        env:
+          DINOFORGE_CI_SIGNER_SSH_KEY: ${{ secrets.DINOFORGE_CI_SIGNER_SSH_KEY }}
+          DINOFORGE_SIGNER_HOST: ${{ secrets.DINOFORGE_SIGNER_HOST }}
+          DINOFORGE_SIGNER_KNOWN_HOSTS: ${{ secrets.DINOFORGE_SIGNER_KNOWN_HOSTS }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          PROFILE: ${{ matrix.profile }}
+          IS_RELEASE_TRIGGER: ${{ (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          SRC="target/forge/${PROFILE}"
+          ARGS=(--esp "${SRC}/esp" --tag "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --run-id "${GITHUB_RUN_ID}")
+          if [ -d "${SRC}/rootfs" ]; then
+            ARGS+=(--rootfs "${SRC}/rootfs")
+          fi
+          if [ -f "${SRC}/dinoforge-${PROFILE}-payload.bin" ]; then
+            ARGS+=(--payload "${SRC}/dinoforge-${PROFILE}-payload.bin")
+          fi
+          if [ "${IS_RELEASE_TRIGGER}" = "true" ]; then
+            ARGS+=(--require-signing)
+          fi
+          python3 scripts/ci-sign-esp.py "${ARGS[@]}"
+          if [ -f "${SRC}/esp/EFI/DINOFORGE/KERNEL.SIG" ]; then
+            cargo run -p xtask -- sign-kernel --input "${SRC}/esp/EFI/DINOFORGE/KERNEL.ELF" --verify-only
+            cargo run -p xtask -- sign-kernel --input "${SRC}/esp/EFI/DINOFORGE/KERNEL.ELF" --detached-out "${SRC}/esp/EFI/DINOFORGE/KERNEL.SIG" --verify-only
+          fi
 
       - name: Package release assets for ${{ matrix.profile }}
         env:
@@ -72,31 +101,139 @@ jobs:
             cp "${SRC}/dinoforge-${PROFILE}-boot.img" "${OUT}/dinoforge-${PROFILE}-boot.img"
           fi
 
-          # 4. Nintendo Switch 1 Hekate / U-Boot UEFI SD-card bundle
-          if [ "${PROFILE}" = "nintendo-switch-1" ] && [ -f "${SRC}/dinoforge-${PROFILE}-Image" ]; then
-            cp "${SRC}/dinoforge-${PROFILE}-Image" "${OUT}/dinoforge-${PROFILE}-Image"
-            STAGE="$(mktemp -d)"
-            cp -R "${SRC}/esp/." "${STAGE}/"
-            mkdir -p "${STAGE}/switchroot/dinoforge" "${STAGE}/bootloader/ini"
-            cp "${SRC}/dinoforge-${PROFILE}-Image" "${STAGE}/switchroot/dinoforge/Image"
-            printf '%s\n' \
-              "[DinoForgeOS (Tegra X1)]" \
-              "l4t=1" \
-              "boot_prefixes=switchroot/dinoforge/" \
-              "id=DFOS01" \
-              "icon=bootloader/res/icon_switch.bmp" \
-              "logopath=bootloader/bootlogo.bmp" \
-              "r2p_action=self" \
-              > "${STAGE}/bootloader/ini/dinoforge.ini"
-            printf '%s\n' \
-              "DinoForgeOS — Nintendo Switch 1 (HAC-001 T210 / Mariko T210B01) Bundle" \
-              "=====================================================================" \
-              "- Recommended boot path: Switch U-Boot UEFI -> EFI/BOOT/BOOTAA64.EFI -> KERNEL.ELF" \
-              "- Includes Tablet UI (form_factor = \"tablet\") and Loom Maxwell sm_53 (gm20b) shaders." \
-              "- Hekate l4t entry template included in bootloader/ini/dinoforge.ini." \
-              > "${STAGE}/README-SWITCH1.txt"
-            (cd "${STAGE}" && zip -rq "${GITHUB_WORKSPACE}/${OUT}/dinoforge-${PROFILE}-sdcard.zip" .)
-            rm -rf "${STAGE}"
+          # 4. Nintendo Switch 1 DinoBoot BPMP payload.bin + standalone SD-card bundle
+          if [ "${PROFILE}" = "nintendo-switch-1" ]; then
+            HAS_PAYLOAD=0
+            HAS_IMAGE=0
+
+            if [ -f "${SRC}/dinoforge-${PROFILE}-payload.bin" ]; then
+              HAS_PAYLOAD=1
+              python3 - "${SRC}/dinoforge-${PROFILE}-payload.bin" <<'PY'
+          import struct, sys
+          from pathlib import Path
+
+          p = Path(sys.argv[1])
+          data = p.read_bytes()
+          if len(data) < 68:
+              raise SystemExit(f"::error::{p} too small ({len(data)} < 68 bytes)")
+          if data[0:4] == b"\x7fELF" or data[0:2] == b"MZ" or data[0:4] == b"\x00\x00\x00\x00":
+              raise SystemExit(f"::error::{p} has forbidden entry bytes ({data[0:4].hex()})")
+          if data[0:4] != b"\x0e\x00\x00\xea" or data[4:12] != b"DFSW1PL\x00":
+              raise SystemExit(f"::error::{p} missing ARMv4T 0xEA00000E branch / DFSW1PL header")
+          stage1_off, stage1_sz = struct.unpack_from("<II", data, 4 + 32)
+          if stage1_off < 64 or stage1_off + 4 > len(data) or stage1_sz == 0:
+              raise SystemExit(f"::error::{p} invalid embedded Stage-1 offset/size")
+          s1_entry = data[stage1_off:stage1_off + 4]
+          if s1_entry == b"\x7fELF" or s1_entry[:2] == b"MZ" or s1_entry == b"\x00\x00\x00\x00":
+              raise SystemExit(f"::error::{p} embedded Stage-1 starts with invalid bytes ({s1_entry.hex()})")
+          print(f"[switch1] Verified BPMP payload.bin header + executable Stage-1 ({len(data)} bytes)")
+          PY
+              cp "${SRC}/dinoforge-${PROFILE}-payload.bin" "${OUT}/dinoforge-${PROFILE}-payload.bin"
+            fi
+
+            if [ -f "${SRC}/dinoforge-${PROFILE}-Image" ]; then
+              HAS_IMAGE=1
+              python3 - "${SRC}/dinoforge-${PROFILE}-Image" <<'PY'
+          import sys
+          from pathlib import Path
+
+          img_path = Path(sys.argv[1])
+          data = img_path.read_bytes()
+          if len(data) < 68:
+              raise SystemExit(f"::error::{img_path} too small ({len(data)} < 68 bytes)")
+          if data[56:60] != b"ARMd":
+              raise SystemExit(f"::error::{img_path} missing ARMd magic (41524d64) at offset 56..60")
+          if data[0:4] == b"\x00\x00\x00\x00":
+              raise SystemExit(f"::error::{img_path} has zero branch instruction code0 == 00000000")
+          if data[64:68] in (b"\x7fELF", b"\x00\x00\x00\x00") or data[64:66] == b"MZ":
+              raise SystemExit(f"::error::{img_path} entry at 64..68 is invalid ({data[64:68].hex()})")
+          print(f"[switch1] Verified native ARM64 Image header ({len(data)} bytes)")
+          PY
+              cp "${SRC}/dinoforge-${PROFILE}-Image" "${OUT}/dinoforge-${PROFILE}-Image"
+            else
+              SW_PROTO="$(python3 -c 'import tomllib, pathlib; print(tomllib.loads(pathlib.Path("dinoforge/forge/profiles/nintendo-switch-1.toml").read_text())["boot"]["protocol"])')"
+              if [ "${SW_PROTO}" = "hekate-l4t" ]; then
+                echo "::error::nintendo-switch-1.toml declares protocol = \"hekate-l4t\" yet dinoforge-${PROFILE}-Image was not emitted"
+                exit 1
+              fi
+              echo "Native Switch 1 bundle withheld: UEFI development ESP emitted (native BL33 stage pending)"
+            fi
+
+            if [ "${HAS_PAYLOAD}" -eq 1 ] || [ "${HAS_IMAGE}" -eq 1 ]; then
+              STAGE="$(mktemp -d)"
+              cp -R "${SRC}/esp/." "${STAGE}/"
+              if [ "${HAS_PAYLOAD}" -eq 1 ]; then
+                cp "${SRC}/dinoforge-${PROFILE}-payload.bin" "${STAGE}/payload.bin"
+                if [ -f "${SRC}/dinoforge-${PROFILE}-payload.bin.sig" ]; then
+                  cp "${SRC}/dinoforge-${PROFILE}-payload.bin.sig" "${STAGE}/payload.bin.sig"
+                fi
+              fi
+              if [ "${HAS_IMAGE}" -eq 1 ]; then
+                mkdir -p "${STAGE}/switchroot/dinoforge" "${STAGE}/bootloader/ini"
+                cp "${SRC}/dinoforge-${PROFILE}-Image" "${STAGE}/switchroot/dinoforge/Image"
+                for fw in bl31.bin bl33.bin; do
+                  if [ -f "${SRC}/${fw}" ] && [ ! -f "${STAGE}/switchroot/dinoforge/${fw}" ]; then
+                    cp "${SRC}/${fw}" "${STAGE}/switchroot/dinoforge/${fw}"
+                  elif [ -f "${SRC}/esp/switchroot/dinoforge/${fw}" ] && [ ! -f "${STAGE}/switchroot/dinoforge/${fw}" ]; then
+                    cp "${SRC}/esp/switchroot/dinoforge/${fw}" "${STAGE}/switchroot/dinoforge/${fw}"
+                  fi
+                done
+                python3 - "${STAGE}/switchroot/dinoforge" <<'PY'
+          import sys
+          from pathlib import Path
+
+          fw_dir = Path(sys.argv[1])
+          for fw in ("bl31.bin", "bl33.bin"):
+              p = fw_dir / fw
+              if not p.is_file():
+                  raise SystemExit(f"::error::Missing native Switch 1 boot stage {p}")
+              raw = p.read_bytes()
+              if len(raw) == 0:
+                  raise SystemExit(f"::error::Native Switch 1 boot stage {p} is empty")
+              if raw[:4] == b"\x7fELF":
+                  raise SystemExit(f"::error::Native Switch 1 boot stage {p} must be flat AArch64 binary, not \\x7fELF")
+          print("[switch1] Verified flat AArch64 bl31.bin and bl33.bin")
+          PY
+                printf '%s\n' \
+                  "[DinoForgeOS (Tegra X1)]" \
+                  "l4t=1" \
+                  "boot_prefixes=switchroot/dinoforge/" \
+                  "id=DFOS01" \
+                  "icon=bootloader/res/icon_switch.bmp" \
+                  "logopath=bootloader/bootlogo.bmp" \
+                  "r2p_action=self" \
+                  > "${STAGE}/bootloader/ini/dinoforge.ini"
+              fi
+              printf '%s\n' \
+                "DinoForgeOS — Nintendo Switch 1 (HAC-001 T210 / Mariko T210B01) Standalone Bundle" \
+                "================================================================================" \
+                "- Root payload.bin: ARMv4T/BPMP (0x4001_0000) DinoBoot payload for RCM / modchip / Hekate." \
+                "- EFI/DINOFORGE/: Signed KERNEL.ELF + KERNEL.SIG, SYSCONFIG.BIN, BINFS.PACK, and BOOTAA64.EFI." \
+                "- Includes Tablet UI (form_factor = \"tablet\") and Loom Maxwell sm_53 (gm20b) shaders." \
+                > "${STAGE}/README-SWITCH1.txt"
+              (cd "${STAGE}" && zip -rq "${GITHUB_WORKSPACE}/${OUT}/dinoforge-${PROFILE}-sdcard.zip" .)
+              rm -rf "${STAGE}"
+            fi
+          fi
+
+          # 5. Tier-1 Driver & SysConfig bundle (when present)
+          if [ -d config/sysconfig ] || [ -d "${SRC}/generated" ]; then
+            SYS_STAGE="$(mktemp -d)"
+            if [ -d config/sysconfig ]; then
+              mkdir -p "${SYS_STAGE}/sysconfig"
+              cp -R config/sysconfig/. "${SYS_STAGE}/sysconfig/"
+            fi
+            if [ -d "${SRC}/generated" ]; then
+              mkdir -p "${SYS_STAGE}/generated"
+              cp -R "${SRC}/generated/." "${SYS_STAGE}/generated/"
+            fi
+            tar -czf "${OUT}/dinoforge-${PROFILE}-sysconfig.tar.gz" -C "${SYS_STAGE}" .
+            rm -rf "${SYS_STAGE}"
+          fi
+
+          # 6. Tier-2 Core System Services bundle (when present)
+          if [ -d "${SRC}/rootfs/services" ]; then
+            tar -czf "${OUT}/dinoforge-${PROFILE}-services.tar.gz" -C "${SRC}/rootfs" services
           fi
 
           ls -lh "${OUT}"
@@ -126,9 +263,9 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Install Clang / LLD (Linux)
+      - name: Install Clang / LLD & System Libraries (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y clang lld
+        run: sudo apt-get update && sudo apt-get install -y clang lld zip libssl-dev libsqlite3-dev libzstd-dev pkg-config
 
       - name: Install Rust nightly toolchain
         uses: dtolnay/rust-toolchain@master
@@ -139,8 +276,12 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build release loomc (all GPU/NPU backends) and xtask builder
-        run: cargo build --release --bin loomc --bin xtask
+      - name: Build release loomc, xtask, dinopkg CLI & dinocfgc/dinoctl
+        run: |
+          set -euo pipefail
+          cargo build --release --bin loomc --bin xtask
+          cargo build --release --manifest-path services/dinopkg/cli/Cargo.toml
+          cargo build --release --manifest-path user/dinocfgc/Cargo.toml
 
       - name: Smoke-test loomc across Mac AGX, Switch 1 Maxwell, AMD RDNA/CDNA & Adreno
         run: |
@@ -173,7 +314,14 @@ jobs:
           cp target/release/loomc "${SDK_STAGE}/bin/loomc"
           cp target/release/xtask "${SDK_STAGE}/bin/xtask"
           cp tools/dinoforge-c++ "${SDK_STAGE}/bin/dinoforge-c++"
-          chmod +x "${SDK_STAGE}/bin/loomc" "${SDK_STAGE}/bin/xtask" "${SDK_STAGE}/bin/dinoforge-c++"
+          cp services/dinopkg/cli/target/release/dinopkg "${SDK_STAGE}/bin/dinopkg"
+          for sys_bin in dinocfgc dinoctl; do
+            if [ -f "user/dinocfgc/target/release/${sys_bin}" ]; then
+              cp "user/dinocfgc/target/release/${sys_bin}" "${SDK_STAGE}/bin/${sys_bin}"
+              chmod +x "${SDK_STAGE}/bin/${sys_bin}"
+            fi
+          done
+          chmod +x "${SDK_STAGE}/bin/loomc" "${SDK_STAGE}/bin/xtask" "${SDK_STAGE}/bin/dinoforge-c++" "${SDK_STAGE}/bin/dinopkg"
 
           # C & C++23 OS API headers & freestanding libdino sources + POSIX sysroot
           cp runtime/sdk/libdino/include/libdino.h "${SDK_STAGE}/include/"
@@ -185,11 +333,20 @@ jobs:
             cp -R runtime/sdk/sysroot/include "${SDK_STAGE}/sysroot/"
           fi
 
-          # Rust & Clang target specs + linker scripts + Loom branch manifest
+          # Rust & Clang target specs + linker scripts + CMake packaging modules + Loom branch manifest
           cp rust-toolchain.toml "${SDK_STAGE}/targets/"
           cp user/init/linker.ld "${SDK_STAGE}/targets/user-linker.ld"
           cp ports/firefox/targets/*.json "${SDK_STAGE}/targets/"
           cp forge/loom-branches.toml "${SDK_STAGE}/loom/"
+          mkdir -p "${SDK_STAGE}/cmake/Modules" "${SDK_STAGE}/templates"
+          cp ports/cmake/Modules/DinoForgePackage.cmake "${SDK_STAGE}/cmake/Modules/"
+          if [ -f ports/cmake/Modules/DinoForgeLoom.cmake ]; then
+            cp ports/cmake/Modules/DinoForgeLoom.cmake "${SDK_STAGE}/cmake/Modules/"
+          fi
+          if [ -d ports/cmake/Modules/Platform ]; then
+            cp -R ports/cmake/Modules/Platform "${SDK_STAGE}/cmake/Modules/"
+          fi
+          cp -R templates/dinopkg "${SDK_STAGE}/templates/"
 
           # Full Rust OS API crate sources
           cp -R dinoforge/runtime/abi "${SDK_STAGE}/rust-crates/dinoforge/runtime/"
@@ -205,8 +362,9 @@ jobs:
           cp runtime/sdk/loom/dinoforge.loom "${SDK_STAGE}/loom/"
           cp user/cpp/hello_cpp.cpp "${SDK_STAGE}/examples/"
           cp runtime/sdk/cpp/examples/hello_files.cpp "${SDK_STAGE}/examples/"
-          cp user/bin/src/bin/cat.rs user/bin/src/bin/desktop.rs user/bin/src/bin/userd.rs "${SDK_STAGE}/examples/"
-          cp docs/*.md README.md AGENTS.md CLAUDE.md "${SDK_STAGE}/docs/"
+          cp user/bin/src/bin/cat.rs user/bin/src/bin/desktop.rs "${SDK_STAGE}/examples/"
+          cp -R user/bin/src/bin/userd "${SDK_STAGE}/examples/userd"
+          cp -R docs/* README.md AGENTS.md CLAUDE.md "${SDK_STAGE}/docs/"
           printf '%s\n' \
             "DinoForgeOS Developer SDK (${HOST_ID}, ${RELEASE_TAG})" \
             "=======================================================" \
@@ -223,8 +381,11 @@ jobs:
             "3. Rust #![no_std] OS API Crates (rust-crates/):" \
             "   Includes dinoforge/runtime/{abi,loom-gfx} and runtime/{syslib,loom-rt,loom-ui,loom-compiler,app-registry,service-mgr}." \
             "" \
-            "4. Full Documentation & Branch Mapping:" \
-            "   See loom/loom-branches.toml, docs/APPS_AND_SERVICES.md, docs/APP_SPEC.md, and docs/DRIVERS.md." \
+            "4. DinoPkg CLI, CMake Packaging Module & Templates (bin/dinopkg, cmake/Modules/, templates/dinopkg/):" \
+            "   ./bin/dinopkg check --help && ./bin/dinopkg pack --help" \
+            "" \
+            "5. Full Documentation & Branch Mapping:" \
+            "   See loom/loom-branches.toml, docs/BUILDING_AND_DEPLOYING.md, docs/platforms/README.md, docs/APPS_AND_SERVICES.md, docs/APP_SPEC.md, and docs/DRIVERS.md." \
             > "${SDK_STAGE}/README-SDK.txt"
 
           tar -czf "release-dist/sdk/dinoforge-sdk-${HOST_ID}-${RELEASE_TAG}.tar.gz" -C release-dist/sdk-stage "dinoforge-sdk-${HOST_ID}-${RELEASE_TAG}"
@@ -249,6 +410,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Rust nightly toolchain (for Secure Boot bundle)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly
+
+      - uses: Swatinem/rust-cache@v2
 
       - name: Download all platform artifacts
         uses: actions/download-artifact@v4
@@ -256,12 +426,239 @@ jobs:
           path: all-assets
           merge-multiple: true
 
+      - name: Generate public UEFI Secure Boot bundle (PK.esl, KEK.esl, db.esl)
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          SB_STAGE="$(mktemp -d "${RUNNER_TEMP:-/tmp}/df-secureboot.XXXXXX")"
+          trap 'rm -rf "$SB_STAGE"' EXIT
+          cargo run -p xtask -- secure-boot-bundle --out "${SB_STAGE}/dinoforge-secureboot-${RELEASE_TAG}"
+          tar -czf "all-assets/dinoforge-secureboot-${RELEASE_TAG}.tar.gz" -C "${SB_STAGE}" "dinoforge-secureboot-${RELEASE_TAG}"
+
+      - name: Bundle public 5-tier PKI certificates (no private keys)
+        run: |
+          set -euo pipefail
+          for crt in \
+            config/certs/dinoforge-root-ca.crt \
+            config/certs/dinoforge-tier0-kernel-ca.crt \
+            config/certs/dinoforge-tier1-driver-ca.crt \
+            config/certs/dinoforge-tier2-system-ca.crt \
+            config/certs/dinoforge-tier3-pkg-ca.crt \
+            config/certs/dinoforge-tier4-tls-ca.crt
+          do
+            if [ ! -f "$crt" ]; then
+              echo "::error::Missing public PKI cert $crt"
+              exit 1
+            fi
+            if grep -q "PRIVATE KEY" "$crt"; then
+              echo "::error::Refusing private key material in $crt"
+              exit 1
+            fi
+            cp "$crt" "all-assets/$(basename "$crt")"
+          done
+          if find all-assets -type f \( -name '*.key' -o -name '*.p12' -o -name '*.pfx' \) | grep -q .; then
+            echo "::error::Private key file detected in release assets!"
+            exit 1
+          fi
+
       - name: Generate SHA256SUMS.txt
         run: |
           set -euo pipefail
           cd all-assets
+          rm -f SHA256SUMS.txt *.sig
           sha256sum * | sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      - name: Sign release assets via Remote SSH Signing Oracle (ECDSA-SHA384)
+        env:
+          SIGNER_SSH_KEY: ${{ secrets.DINOFORGE_CI_SIGNER_SSH_KEY }}
+          SIGNER_HOST: ${{ secrets.DINOFORGE_SIGNER_HOST }}
+          SIGNER_KNOWN_HOSTS: ${{ secrets.DINOFORGE_SIGNER_KNOWN_HOSTS }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          REPO_NAME: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          IS_RELEASE_TRIGGER: ${{ (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SIGNER_SSH_KEY:-}" ] || [ -z "${SIGNER_HOST:-}" ] || [ -z "${SIGNER_KNOWN_HOSTS:-}" ]; then
+            if [ "${IS_RELEASE_TRIGGER}" = "true" ]; then
+              echo "::error::Fail-closed signing required on release tag / workflow_dispatch: DINOFORGE_CI_SIGNER_SSH_KEY, DINOFORGE_SIGNER_HOST, and DINOFORGE_SIGNER_KNOWN_HOSTS must all be configured."
+              exit 1
+            fi
+            echo "[pki] Skipping remote signing (DINOFORGE_CI_SIGNER_SSH_KEY / DINOFORGE_SIGNER_HOST / DINOFORGE_SIGNER_KNOWN_HOSTS not configured)."
+            exit 0
+          fi
+
+          umask 077
+          TMP_SSH="$(mktemp -d "${RUNNER_TEMP:-/tmp}/df-ci-ssh.XXXXXX")"
+          trap 'rm -rf "$TMP_SSH"' EXIT
+          SSH_KEY="${TMP_SSH}/id_ci_signer"
+          KNOWN_HOSTS="${TMP_SSH}/known_hosts"
+          printf '%s\n' "$SIGNER_SSH_KEY" > "$SSH_KEY"
+          printf '%s\n' "$SIGNER_KNOWN_HOSTS" > "$KNOWN_HOSTS"
+          chmod 0600 "$SSH_KEY" "$KNOWN_HOSTS"
+
+          sign_tier() {
+            local tier="$1"
+            shift
+            local assets=("$@")
+            if [ "${#assets[@]}" -eq 0 ]; then
+              echo "[pki] No Tier-${tier} assets to sign."
+              return 0
+            fi
+
+            local req_json="${TMP_SSH}/req_t${tier}.json"
+            local resp_json="${TMP_SSH}/resp_t${tier}.json"
+
+            python3 - "$tier" "$RELEASE_TAG" "$REPO_NAME" "$RUN_ID" "$req_json" "${assets[@]}" <<'PY'
+          import hashlib, json, os, sys
+          tier = int(sys.argv[1])
+          tag, repo, run_id, out_path = sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+          paths = sys.argv[6:]
+          digests = []
+          for p in paths:
+              h = hashlib.sha384()
+              with open(p, "rb") as f:
+                  for chunk in iter(lambda: f.read(65536), b""):
+                      h.update(chunk)
+              digests.append({"file": os.path.basename(p), "sha384": h.hexdigest()})
+          payload = {
+              "tag": tag,
+              "repo": repo,
+              "run_id": run_id,
+              "tier": tier,
+              "digests": digests,
+          }
+          with open(out_path, "w", encoding="utf-8") as out:
+              json.dump(payload, out)
+          PY
+
+            ssh -i "$SSH_KEY" \
+              -o BatchMode=yes \
+              -o UserKnownHostsFile="$KNOWN_HOSTS" \
+              -o StrictHostKeyChecking=yes \
+              -o IdentitiesOnly=yes \
+              "dinoci@${SIGNER_HOST}" < "$req_json" > "$resp_json"
+
+            python3 - "$tier" "$resp_json" "${assets[@]}" <<'PY'
+          import base64, json, os, sys
+          expected_tier = int(sys.argv[1])
+          resp_path = sys.argv[2]
+          paths = sys.argv[3:]
+          with open(resp_path, "r", encoding="utf-8") as f:
+              resp = json.load(f)
+          if resp.get("tier") != expected_tier:
+              raise SystemExit(f"oracle returned tier {resp.get('tier')} (expected {expected_tier})")
+          by_file = {item["file"]: item["signature_b64"] for item in resp.get("signatures", [])}
+          for p in paths:
+              bname = os.path.basename(p)
+              if bname not in by_file:
+                  raise SystemExit(f"oracle response missing signature for {bname}")
+              sig_bytes = base64.b64decode(by_file[bname], validate=True)
+              with open(f"{p}.sig", "wb") as sf:
+                  sf.write(sig_bytes)
+          print(f"[pki] Oracle signed Tier-{expected_tier}: {len(paths)} asset(s) (merkle_log_index={resp.get('merkle_log_index')}, oid={resp.get('policy_oid')})")
+          PY
+          }
+
+          shopt -s nullglob
+          tier0_assets=(
+            all-assets/dinoforge-*-kernel.elf
+            all-assets/dinoforge-*-esp.tar.gz
+            all-assets/dinoforge-*-boot.img
+            all-assets/dinoforge-*-Image
+            all-assets/dinoforge-*-payload.bin
+            all-assets/dinoforge-*-sdcard.zip
+            all-assets/dinoforge-secureboot-*.tar.gz
+            all-assets/SHA256SUMS.txt
+          )
+          tier1_assets=(
+            all-assets/dinoforge-*-sysconfig.tar.gz
+            all-assets/*driver*.tar.gz
+          )
+          tier2_assets=(
+            all-assets/dinoforge-*-services.tar.gz
+            all-assets/dinoforge-sdk-*.tar.gz
+            all-assets/dinoforge-full-source-*.tar.gz
+          )
+
+          sign_tier 0 "${tier0_assets[@]}"
+          sign_tier 1 "${tier1_assets[@]}"
+          sign_tier 2 "${tier2_assets[@]}"
+
+      - name: Verify PKI chain, Tier OIDs, and every release signature before upload
+        env:
+          IS_RELEASE_TRIGGER: ${{ (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          TMP_PUB="$(mktemp -d "${RUNNER_TEMP:-/tmp}/df-pki-pub.XXXXXX")"
+          trap 'rm -rf "$TMP_PUB"' EXIT
+
+          # 1. Verify Tier-0/1/2 CA certs chain to DinoForgeOS Root CA and carry expected Tier OIDs
+          verify_tier_cert() {
+            local tier="$1"
+            local cert="$2"
+            local expected_oid="1.3.6.1.4.1.61337.1.${tier}"
+            openssl verify -CAfile config/certs/dinoforge-root-ca.crt "$cert"
+            if ! openssl x509 -in "$cert" -noout -text | grep -qF "$expected_oid"; then
+              echo "::error::Certificate $cert missing expected Tier-${tier} OID $expected_oid"
+              exit 1
+            fi
+            openssl x509 -in "$cert" -pubkey -noout > "${TMP_PUB}/tier${tier}.pub"
+          }
+
+          verify_tier_cert 0 config/certs/dinoforge-tier0-kernel-ca.crt
+          verify_tier_cert 1 config/certs/dinoforge-tier1-driver-ca.crt
+          verify_tier_cert 2 config/certs/dinoforge-tier2-system-ca.crt
+
+          # 2. Verify zero private keys leaked into all-assets/
+          if grep -rn "PRIVATE KEY" all-assets/ >/dev/null 2>&1; then
+            echo "::error::PRIVATE KEY material detected in all-assets!"
+            exit 1
+          fi
+
+          # 3. Verify 100% of downloadable assets have a corresponding .sig
+          shopt -s nullglob
+          for asset in all-assets/*; do
+            case "$(basename "$asset")" in
+              *.crt|*.sig)
+                continue
+                ;;
+            esac
+            if [ "${IS_RELEASE_TRIGGER}" = "true" ] && [ ! -f "${asset}.sig" ]; then
+              echo "::error::Release asset missing required ECDSA-SHA384 .sig: $asset"
+              exit 1
+            fi
+          done
+
+          # 4. Verify every generated .sig against its matching Tier public key
+          verified_count=0
+          for sig in all-assets/*.sig; do
+            asset="${sig%.sig}"
+            if [ ! -f "$asset" ]; then
+              echo "::error::Orphan signature without asset: $sig"
+              exit 1
+            fi
+            case "$(basename "$asset")" in
+              dinoforge-*-sysconfig.tar.gz|*driver*.tar.gz)
+                pub="${TMP_PUB}/tier1.pub"
+                ;;
+              dinoforge-*-services.tar.gz|dinoforge-sdk-*.tar.gz|dinoforge-full-source-*.tar.gz)
+                pub="${TMP_PUB}/tier2.pub"
+                ;;
+              *)
+                pub="${TMP_PUB}/tier0.pub"
+                ;;
+            esac
+            openssl dgst -sha384 -verify "$pub" -signature "$sig" "$asset"
+            verified_count=$((verified_count + 1))
+          done
+          if [ "${IS_RELEASE_TRIGGER}" = "true" ] && [ "$verified_count" -eq 0 ]; then
+            echo "::error::Zero release signatures verified on tagged/dispatched release!"
+            exit 1
+          fi
+          echo "[pki] Verified PKI chain + ${verified_count} ECDSA-SHA384 release signature(s)."
 
       - name: Create or update GitHub Release
         env:

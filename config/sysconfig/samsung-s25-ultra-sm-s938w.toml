@@ -1,0 +1,77 @@
+# Auto-generated /etc/dinoforge/sysconfig.toml by `forge/codegen`
+# Machine: samsung-s25-ultra-sm-s938w (arch=aarch64, form_factor=phone, cores=8, page_size=4096B, target_ram=12288 MiB)
+
+[meta]
+machine_id = "samsung-s25-ultra-sm-s938w"
+form_factor = "phone"
+abi_version = 1
+generation = 1
+flags = 1
+target_ram_bytes = 12884901888
+min_ram_bytes = 6442450944
+estimated_ram_bytes = 2417164288
+payload_sha256 = "dc3615d23063bd452493918d981e22cb71400cd4cdf35a1053a1c865d27cea9d"
+
+[net]
+max_sockets = 768
+tcp_rx_buf_bytes = 524288
+tcp_tx_buf_bytes = 131072
+rx_batch_limit = 128
+ooo_seg_limit = 256
+udp_rx_buf_bytes = 131072
+arp_cache_entries = 512
+dns_cache_entries = 512
+vpp_ring_slots = 2048
+vpp_enabled = true
+tcp_ecn_enabled = true
+
+[mm]
+mmap_min_addr = 65536
+zram_enabled = true
+zram_max_pct = 30
+swap_batch_kb = 256
+user_stack_kb = 2048
+kernel_stack_kb = 48
+max_vmo_count = 32768
+reclaim_watermark_pct = 12
+dirty_ratio_pct = 25
+page_alloc_reserve_kb = 98304
+hugepages_enabled = true
+oom_kill_enabled = true
+
+[sched]
+grace_window_ns = 1500000
+max_threads = 2048
+max_tasks = 1024
+timeslice_us = 5000
+min_granularity_us = 750
+wakeup_latency_us = 1500
+runqueue_depth_limit = 512
+rt_bandwidth_pct = 85
+preempt_enabled = true
+idle_halt_enabled = true
+
+[fs]
+max_open_fds = 8192
+dcache_entries = 32768
+page_cache_mb = 1024
+inode_cache_entries = 16384
+journal_buffer_kb = 8192
+readahead_kb = 512
+max_mounts = 128
+fbe_required = true
+aead_verify_reads = true
+
+[security]
+enforce_wx = true
+enforce_sandbox_consent = true
+enforce_iommu = true
+allow_unsigned_blob = false
+enforce_kaslr = true
+enforce_smep_smap_pan = true
+enforce_fbe_vault_zeroize = true
+enforce_measured_boot = true
+kptr_restrict = true
+dmesg_restrict = true
+min_aslr_entropy_bits = 32
+max_pending_consents = 64

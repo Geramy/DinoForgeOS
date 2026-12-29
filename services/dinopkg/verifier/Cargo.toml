@@ -1,0 +1,21 @@
+[package]
+name = "dinopkg-verifier"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Automated 6-gate verification pipeline for DinoForgeOS .dpk package submissions (Ed25519, SAST + multi-ISA loomc, hermetic build, elf_audit W^X/capability enforcement, sandbox smoke, Merkle transparency counter-signing)"
+
+[workspace]
+
+[dependencies]
+dinopkg-core = { path = "../core" }
+kernel-core = { path = "../../../dinoforge/kernel/core" }
+runtime-abi = { path = "../../../dinoforge/runtime/abi" }
+runtime-loom-compiler = { path = "../../../runtime/loom-compiler" }
+blake3 = "1"
+hex = "0.4"
+semver = { version = "1", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+toml = "0.8"

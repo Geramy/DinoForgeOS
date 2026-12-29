@@ -1,13 +1,23 @@
 """Zero-copy VMO tensors and GIL-free async Loom GPU/NPU compute bridge (`dinoforge.loom`).
 
-Binds directly to `libdinoforge_loom_py` via `ctypes.CDLL` (which releases the Python GIL
-across every native compute and compilation call), falling back cleanly to a pure-Python
-reference implementation when the native library is not yet built.
+Binds to the native `_dinoforge_loom` CPython C-extension (loaded via `ld-dino.so` on
+DinoForgeOS) or `libdinoforge_loom_py` via `ctypes.CDLL` on host systems (both releasing
+the Python GIL across every native compute and compilation call), falling back cleanly to a
+pure-Python reference implementation when neither native library is present.
 """
 
 from __future__ import annotations
 
-import ctypes
+try:
+    import ctypes
+except ImportError:  # pragma: no cover - e.g. minimal target without libffi
+    ctypes = None  # type: ignore[assignment]
+
+try:
+    import _dinoforge_loom as _C_EXT  # type: ignore[import-not-found]
+except ImportError:
+    _C_EXT = None
+
 import hashlib
 import math
 import os
@@ -112,30 +122,31 @@ _ACCELERATOR_METADATA: dict[Device, dict[str, object]] = {
 }
 
 
-class _CDmaDescriptor(ctypes.Structure):
-    _fields_ = [
-        ("vmo_id", ctypes.c_uint64),
-        ("phys_or_va_addr", ctypes.c_uint64),
-        ("byte_offset", ctypes.c_uint64),
-        ("byte_len", ctypes.c_uint64),
-        ("align_bytes", ctypes.c_uint32),
-        ("path_kind", ctypes.c_uint32),
-        ("flags", ctypes.c_uint32),
-        ("_reserved", ctypes.c_uint32),
-    ]
+if ctypes is not None:
+    class _CDmaDescriptor(ctypes.Structure):
+        _fields_ = [
+            ("vmo_id", ctypes.c_uint64),
+            ("phys_or_va_addr", ctypes.c_uint64),
+            ("byte_offset", ctypes.c_uint64),
+            ("byte_len", ctypes.c_uint64),
+            ("align_bytes", ctypes.c_uint32),
+            ("path_kind", ctypes.c_uint32),
+            ("flags", ctypes.c_uint32),
+            ("_reserved", ctypes.c_uint32),
+        ]
 
 
-class _CLoomStats(ctypes.Structure):
-    _fields_ = [
-        ("zero_copy_bytes", ctypes.c_uint64),
-        ("cache_hits", ctypes.c_uint64),
-        ("cache_misses", ctypes.c_uint64),
-        ("dispatches", ctypes.c_uint64),
-        ("batches_submitted", ctypes.c_uint64),
-        ("completed_fences", ctypes.c_uint64),
-        ("active_accelerator", ctypes.c_uint32),
-        ("cached_kernels", ctypes.c_uint32),
-    ]
+    class _CLoomStats(ctypes.Structure):
+        _fields_ = [
+            ("zero_copy_bytes", ctypes.c_uint64),
+            ("cache_hits", ctypes.c_uint64),
+            ("cache_misses", ctypes.c_uint64),
+            ("dispatches", ctypes.c_uint64),
+            ("batches_submitted", ctypes.c_uint64),
+            ("completed_fences", ctypes.c_uint64),
+            ("active_accelerator", ctypes.c_uint32),
+            ("cached_kernels", ctypes.c_uint32),
+        ]
 
 
 @dataclass(frozen=True)
@@ -188,12 +199,13 @@ def _candidate_lib_paths() -> list[Path]:
     crate_target = port_root / "dinoforge-loom-py" / "target"
     for profile in ("release", "debug"):
         candidates.append(crate_target / profile / lib_name)
+    candidates.append(Path("/lib") / lib_name)
     candidates.append(Path("/usr/lib") / lib_name)
     candidates.append(Path(lib_name))
     return candidates
 
 
-def _configure_native_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
+def _configure_native_lib(lib: object) -> object:
     c_void_p = ctypes.c_void_p
     c_size_p = ctypes.POINTER(ctypes.c_size_t)
 
@@ -261,8 +273,10 @@ def _configure_native_lib(lib: ctypes.CDLL) -> ctypes.CDLL:
     return lib
 
 
-def _load_native_lib() -> ctypes.CDLL | None:
+def _load_native_lib() -> object | None:
     if os.environ.get("DINOFORGE_LOOM_PURE_PYTHON") == "1":
+        return None
+    if ctypes is None:
         return None
     for path in _candidate_lib_paths():
         if path.is_file():
@@ -273,7 +287,8 @@ def _load_native_lib() -> ctypes.CDLL | None:
     return None
 
 
-_NATIVE_LIB: ctypes.CDLL | None = _load_native_lib()
+_USE_C_EXT: bool = _C_EXT is not None and os.environ.get("DINOFORGE_LOOM_PURE_PYTHON") != "1"
+_NATIVE_LIB: object | None = None if _USE_C_EXT else _load_native_lib()
 
 
 def _prod(shape: Sequence[int]) -> int:
@@ -311,6 +326,7 @@ class Runtime:
 
     def __init__(self, device: Device = Device.AMD_RDNA35) -> None:
         self._device = Device(device)
+        self._ext = _C_EXT if _USE_C_EXT else None
         self._lib = _NATIVE_LIB
         self._handle: int | None = None
         self._py_cache: dict[tuple[str, int], int] = {}
@@ -322,7 +338,12 @@ class Runtime:
         self._py_dispatches = 0
         self._py_fences = 0
 
-        if self._lib is not None:
+        if self._ext is not None:
+            handle = self._ext.rt_create(int(self._device))
+            if not handle:
+                raise RuntimeError(f"df_loom_rt_create failed for device {self._device!r}")
+            self._handle = int(handle)
+        elif self._lib is not None:
             handle = self._lib.df_loom_rt_create(int(self._device))
             if not handle:
                 raise RuntimeError(f"df_loom_rt_create failed for device {self._device!r}")
@@ -330,7 +351,7 @@ class Runtime:
 
     @property
     def is_native(self) -> bool:
-        return self._lib is not None and self._handle is not None
+        return (self._ext is not None or self._lib is not None) and self._handle is not None
 
     @property
     def device(self) -> Device:
@@ -339,16 +360,24 @@ class Runtime:
     def set_device(self, device: Device) -> None:
         target = Device(device)
         if self.is_native:
-            assert self._lib is not None and self._handle is not None
-            rc = self._lib.df_loom_rt_set_accelerator(ctypes.c_void_p(self._handle), int(target))
+            assert self._handle is not None
+            if self._ext is not None:
+                rc = self._ext.rt_set_accelerator(self._handle, int(target))
+            else:
+                assert self._lib is not None
+                rc = self._lib.df_loom_rt_set_accelerator(ctypes.c_void_p(self._handle), int(target))
             if rc != DF_LOOM_OK:
                 raise RuntimeError(f"df_loom_rt_set_accelerator failed with rc={rc}")
         self._device = target
 
     def close(self) -> None:
-        if self._lib is not None and self._handle is not None:
-            self._lib.df_loom_rt_destroy(ctypes.c_void_p(self._handle))
-            self._handle = None
+        if self._handle is not None:
+            if self._ext is not None:
+                self._ext.rt_destroy(self._handle)
+                self._handle = None
+            elif self._lib is not None:
+                self._lib.df_loom_rt_destroy(ctypes.c_void_p(self._handle))
+                self._handle = None
 
     def __enter__(self) -> Runtime:
         return self
@@ -366,11 +395,21 @@ class Runtime:
         if not source.strip():
             raise ValueError("Loom kernel source cannot be empty")
         if self.is_native:
-            assert self._lib is not None and self._handle is not None
+            assert self._handle is not None
             encoded = source.encode("utf-8")
+            accel_arg = DF_LOOM_ACCEL_ACTIVE if device is None else int(target)
+            if self._ext is not None:
+                rc, kid_val, hit_val = self._ext.compile_cached(self._handle, encoded, accel_arg)
+                if rc != DF_LOOM_OK:
+                    raise RuntimeError(f"df_loom_compile_cached failed with rc={rc}")
+                return CompiledKernelHandle(
+                    kernel_id=int(kid_val),
+                    device=target,
+                    cache_hit=bool(hit_val),
+                )
+            assert self._lib is not None
             kid = ctypes.c_uint64(0)
             hit = ctypes.c_uint32(0)
-            accel_arg = DF_LOOM_ACCEL_ACTIVE if device is None else int(target)
             rc = self._lib.df_loom_compile_cached(
                 ctypes.c_void_p(self._handle),
                 encoded,
@@ -400,7 +439,21 @@ class Runtime:
 
     def stats(self) -> RuntimeStats:
         if self.is_native:
-            assert self._lib is not None and self._handle is not None
+            assert self._handle is not None
+            if self._ext is not None:
+                zcb, hits, misses, disp, batches, fences, accel, cached = self._ext.rt_stats(self._handle)
+                return RuntimeStats(
+                    zero_copy_bytes=int(zcb),
+                    cache_hits=int(hits),
+                    cache_misses=int(misses),
+                    dispatches=int(disp),
+                    batches_submitted=int(batches),
+                    completed_fences=int(fences),
+                    active_accelerator=Device(int(accel)),
+                    cached_kernels=int(cached),
+                    native_backend=True,
+                )
+            assert self._lib is not None
             raw = _CLoomStats()
             rc = self._lib.df_loom_rt_stats(ctypes.c_void_p(self._handle), ctypes.byref(raw))
             if rc != DF_LOOM_OK:
@@ -466,13 +519,17 @@ class Tensor:
         if _native_handle is not None:
             self._handle = _native_handle
         elif self._runtime.is_native:
-            lib = self._runtime._lib
             rt_h = self._runtime._handle
-            assert lib is not None and rt_h is not None
-            c_shape = (ctypes.c_size_t * len(self._shape))(*self._shape)
-            handle = lib.df_loom_tensor_alloc(
-                ctypes.c_void_p(rt_h), c_shape, len(self._shape), int(self._dtype)
-            )
+            assert rt_h is not None
+            if self._runtime._ext is not None:
+                handle = self._runtime._ext.tensor_alloc(rt_h, self._shape, int(self._dtype))
+            else:
+                lib = self._runtime._lib
+                assert lib is not None
+                c_shape = (ctypes.c_size_t * len(self._shape))(*self._shape)
+                handle = lib.df_loom_tensor_alloc(
+                    ctypes.c_void_p(rt_h), c_shape, len(self._shape), int(self._dtype)
+                )
             if not handle:
                 raise MemoryError(f"df_loom_tensor_alloc failed for shape {self._shape}")
             self._handle = int(handle)
@@ -536,6 +593,9 @@ class Tensor:
         if len(flat) != self._numel:
             raise ValueError(f"expected {self._numel} elements, got {len(flat)}")
         if self._handle is not None:
+            if self._runtime._ext is not None:
+                self._runtime._ext.tensor_write_f32(self._handle, flat)
+                return
             lib = self._runtime._lib
             assert lib is not None
             nbytes = ctypes.c_size_t(0)
@@ -549,6 +609,8 @@ class Tensor:
 
     def _read_f32(self) -> list[float]:
         if self._handle is not None:
+            if self._runtime._ext is not None:
+                return list(self._runtime._ext.tensor_read_f32(self._handle))
             lib = self._runtime._lib
             assert lib is not None
             nbytes = ctypes.c_size_t(0)
@@ -570,9 +632,12 @@ class Tensor:
     def view(self) -> Tensor:
         """Returns a zero-copy tensor view aliasing the exact same backing VMO."""
         if self._handle is not None:
-            lib = self._runtime._lib
-            assert lib is not None
-            vh = lib.df_loom_tensor_view(ctypes.c_void_p(self._handle))
+            if self._runtime._ext is not None:
+                vh = self._runtime._ext.tensor_view(self._handle)
+            else:
+                lib = self._runtime._lib
+                assert lib is not None
+                vh = lib.df_loom_tensor_view(ctypes.c_void_p(self._handle))
             if not vh:
                 raise RuntimeError("df_loom_tensor_view failed")
             return Tensor(
@@ -591,6 +656,19 @@ class Tensor:
 
     def dma_descriptor(self) -> DmaDescriptor:
         if self._handle is not None:
+            if self._runtime._ext is not None:
+                vmo_id, addr, byte_offset, byte_len, align_bytes, path_kind, flags = (
+                    self._runtime._ext.tensor_dma_desc(self._handle)
+                )
+                return DmaDescriptor(
+                    vmo_id=int(vmo_id),
+                    phys_or_va_addr=int(addr),
+                    byte_offset=int(byte_offset),
+                    byte_len=int(byte_len),
+                    align_bytes=int(align_bytes),
+                    path_kind=MemoryPathKind(int(path_kind)),
+                    flags=int(flags),
+                )
             lib = self._runtime._lib
             assert lib is not None
             raw = _CDmaDescriptor()
@@ -617,9 +695,13 @@ class Tensor:
         )
 
     def close(self) -> None:
-        if self._handle is not None and self._runtime._lib is not None:
-            self._runtime._lib.df_loom_tensor_free(ctypes.c_void_p(self._handle))
-            self._handle = None
+        if self._handle is not None:
+            if self._runtime._ext is not None:
+                self._runtime._ext.tensor_free(self._handle)
+                self._handle = None
+            elif self._runtime._lib is not None:
+                self._runtime._lib.df_loom_tensor_free(ctypes.c_void_p(self._handle))
+                self._handle = None
 
     def __matmul__(self, other: Tensor) -> Tensor:
         return matmul(self, other)
@@ -653,15 +735,19 @@ def matmul(
     result = out if out is not None else Tensor.zeros((a.shape[0], b.shape[1]), a.dtype, runtime=rt)
 
     if rt.is_native and a._handle is not None and b._handle is not None and result._handle is not None:
-        assert rt._lib is not None and rt._handle is not None
-        fence = ctypes.c_uint64(0)
-        rc = rt._lib.df_loom_dispatch_matmul(
-            ctypes.c_void_p(rt._handle),
-            ctypes.c_void_p(a._handle),
-            ctypes.c_void_p(b._handle),
-            ctypes.c_void_p(result._handle),
-            ctypes.byref(fence),
-        )
+        assert rt._handle is not None
+        if rt._ext is not None:
+            rc, _fence = rt._ext.dispatch_matmul(rt._handle, a._handle, b._handle, result._handle)
+        else:
+            assert rt._lib is not None
+            fence = ctypes.c_uint64(0)
+            rc = rt._lib.df_loom_dispatch_matmul(
+                ctypes.c_void_p(rt._handle),
+                ctypes.c_void_p(a._handle),
+                ctypes.c_void_p(b._handle),
+                ctypes.c_void_p(result._handle),
+                ctypes.byref(fence),
+            )
         if rc != DF_LOOM_OK:
             raise RuntimeError(f"df_loom_dispatch_matmul failed with rc={rc}")
         return result
@@ -693,14 +779,18 @@ def relu(
     result = out if out is not None else Tensor.zeros(x.shape, x.dtype, runtime=rt)
 
     if rt.is_native and x._handle is not None and result._handle is not None:
-        assert rt._lib is not None and rt._handle is not None
-        fence = ctypes.c_uint64(0)
-        rc = rt._lib.df_loom_dispatch_relu(
-            ctypes.c_void_p(rt._handle),
-            ctypes.c_void_p(x._handle),
-            ctypes.c_void_p(result._handle),
-            ctypes.byref(fence),
-        )
+        assert rt._handle is not None
+        if rt._ext is not None:
+            rc, _fence = rt._ext.dispatch_relu(rt._handle, x._handle, result._handle)
+        else:
+            assert rt._lib is not None
+            fence = ctypes.c_uint64(0)
+            rc = rt._lib.df_loom_dispatch_relu(
+                ctypes.c_void_p(rt._handle),
+                ctypes.c_void_p(x._handle),
+                ctypes.c_void_p(result._handle),
+                ctypes.byref(fence),
+            )
         if rc != DF_LOOM_OK:
             raise RuntimeError(f"df_loom_dispatch_relu failed with rc={rc}")
         return result
@@ -723,14 +813,18 @@ def softmax(
     result = out if out is not None else Tensor.zeros(x.shape, x.dtype, runtime=rt)
 
     if rt.is_native and x._handle is not None and result._handle is not None:
-        assert rt._lib is not None and rt._handle is not None
-        fence = ctypes.c_uint64(0)
-        rc = rt._lib.df_loom_dispatch_softmax(
-            ctypes.c_void_p(rt._handle),
-            ctypes.c_void_p(x._handle),
-            ctypes.c_void_p(result._handle),
-            ctypes.byref(fence),
-        )
+        assert rt._handle is not None
+        if rt._ext is not None:
+            rc, _fence = rt._ext.dispatch_softmax(rt._handle, x._handle, result._handle)
+        else:
+            assert rt._lib is not None
+            fence = ctypes.c_uint64(0)
+            rc = rt._lib.df_loom_dispatch_softmax(
+                ctypes.c_void_p(rt._handle),
+                ctypes.c_void_p(x._handle),
+                ctypes.c_void_p(result._handle),
+                ctypes.byref(fence),
+            )
         if rc != DF_LOOM_OK:
             raise RuntimeError(f"df_loom_dispatch_softmax failed with rc={rc}")
         return result
@@ -755,7 +849,7 @@ def accelerator_info(device: Device | None = None) -> dict[str, object]:
     dev = default_runtime().device if device is None else Device(device)
     meta = dict(_ACCELERATOR_METADATA[dev])
     meta["device"] = dev
-    meta["native_bridge_loaded"] = _NATIVE_LIB is not None
+    meta["native_bridge_loaded"] = _USE_C_EXT or (_NATIVE_LIB is not None)
     return meta
 
 

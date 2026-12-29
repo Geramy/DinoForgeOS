@@ -1,10 +1,89 @@
 use runtime_abi::syscall::{
-    GFX_OP_COMPOSITE_FLUSH, GFX_OP_CURSOR_MOVE, GFX_OP_LAYER_BEGIN, GFX_OP_LAYER_END,
+    CapId, GFX_OP_COMPOSITE_FLUSH, GFX_OP_CURSOR_MOVE, GFX_OP_LAYER_BEGIN, GFX_OP_LAYER_END,
     GFX_OP_LAYER_PLACE, GFX_OP_PRESENT, GFX_SUBMIT_DEFER_PRESENT, GFX_SUBMIT_PRESENT,
-    GfxSurfaceInfo, InputEventAbi, LoomGfxCmd, SyscallNr,
+    GfxSurfaceBlitAbi, GfxSurfaceInfo, InputEventAbi, LoomGfxCmd, SyscallNr,
 };
 
 use crate::raw::syscall6;
+
+/// Packs signed `(x, y)` coordinates into the `u64` argument of `SyscallNr::GfxSetLayerProps`.
+#[inline]
+pub const fn pack_layer_xy(x: i32, y: i32) -> u64 {
+    ((x as u32 as u64) & 0xFFFF_FFFF) | (((y as u32 as u64) & 0xFFFF_FFFF) << 32)
+}
+
+/// Unpacks `(x, y)` coordinates from a packed `GfxSetLayerProps` `u64`.
+#[inline]
+pub const fn unpack_layer_xy(packed: u64) -> (i32, i32) {
+    let x = (packed & 0xFFFF_FFFF) as u32 as i32;
+    let y = ((packed >> 32) & 0xFFFF_FFFF) as u32 as i32;
+    (x, y)
+}
+
+/// Binds an external `CapObject::Vmo` directly as a compositor layer (`SyscallNr::GfxCreateLayer`).
+pub fn create_layer(
+    width: u32,
+    height: u32,
+    vmo_cap: CapId,
+    flags: u32,
+) -> Result<u32, isize> {
+    let r = unsafe {
+        syscall6(
+            SyscallNr::GfxCreateLayer,
+            width as u64,
+            height as u64,
+            vmo_cap.0 as u64,
+            flags as u64,
+            0,
+            0,
+        )
+    };
+    if r < 0 { Err(r) } else { Ok(r as u32) }
+}
+
+/// Destroys a compositor layer created by [`create_layer`] (`SyscallNr::GfxDestroyLayer`).
+pub fn destroy_layer(layer_id: u32) -> Result<(), isize> {
+    let r = unsafe { syscall6(SyscallNr::GfxDestroyLayer, layer_id as u64, 0, 0, 0, 0, 0) };
+    if r < 0 { Err(r) } else { Ok(()) }
+}
+
+/// Uploads a dirty rectangle from a client surface into a compositor layer (`SyscallNr::GfxBlitLayer`).
+pub fn blit_layer(req: &GfxSurfaceBlitAbi) -> Result<usize, isize> {
+    let r = unsafe {
+        syscall6(
+            SyscallNr::GfxBlitLayer,
+            req as *const GfxSurfaceBlitAbi as u64,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
+    };
+    if r < 0 { Err(r) } else { Ok(r as usize) }
+}
+
+/// Updates a compositor layer's `(x, y)` position, `z_order`, and visibility (`SyscallNr::GfxSetLayerProps`).
+pub fn set_layer_props(
+    layer_id: u32,
+    x: i32,
+    y: i32,
+    z_order: u32,
+    visible: bool,
+) -> Result<(), isize> {
+    let r = unsafe {
+        syscall6(
+            SyscallNr::GfxSetLayerProps,
+            layer_id as u64,
+            pack_layer_xy(x, y),
+            z_order as u64,
+            visible as u64,
+            0,
+            0,
+        )
+    };
+    if r < 0 { Err(r) } else { Ok(()) }
+}
 
 pub fn info() -> Result<GfxSurfaceInfo, isize> {
     let mut inf = GfxSurfaceInfo {

@@ -6,6 +6,7 @@
 
 use crate::elements::primitives::{contains, copy_str, draw_button, draw_card};
 use crate::layout::Rect;
+use crate::shell::apps::store_types::StoreStage;
 use crate::shell::{DIRTY_ALL, DIRTY_MENU, DinoShell, ModernFrame, ShellAction};
 use runtime_abi::syscall::{GFX_OP_GLASS_PANEL, GFX_OP_ICON, GFX_OP_SHADOW, ICON_SECURITY, LoomGfxCmd};
 
@@ -184,6 +185,16 @@ impl DinoShell {
     pub(crate) fn handle_consent_click(&mut self, x: u32, y: u32) -> Option<ShellAction<'_>> {
         let prompt = self.pending_consent?;
         if contains(self.consent_allow_rect(), x, y) {
+            if let Some((req_id, idx)) = self.store.pending_consent_pkg.take()
+                && req_id == prompt.req_id
+                && idx < self.store.pkg_count
+            {
+                self.store.packages[idx].consent_granted = true;
+                self.store.packages[idx].stage = StoreStage::Idle;
+            }
+            if self.trust.apply_dev_mode_consent(prompt.req_id, true) {
+                self.dirty_layers |= DIRTY_ALL;
+            }
             self.clear_consent_prompt();
             return Some(ShellAction::DecideConsent {
                 req_id: prompt.req_id,
@@ -191,6 +202,14 @@ impl DinoShell {
             });
         }
         if contains(self.consent_deny_rect(), x, y) {
+            if let Some((req_id, idx)) = self.store.pending_consent_pkg.take()
+                && req_id == prompt.req_id
+                && idx < self.store.pkg_count
+            {
+                self.store.packages[idx].consent_granted = false;
+                self.store.packages[idx].stage = StoreStage::Idle;
+            }
+            let _ = self.trust.apply_dev_mode_consent(prompt.req_id, false);
             self.clear_consent_prompt();
             return Some(ShellAction::DecideConsent {
                 req_id: prompt.req_id,

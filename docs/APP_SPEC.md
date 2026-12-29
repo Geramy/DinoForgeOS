@@ -2,7 +2,7 @@
 
 This specification defines the **zero-boilerplate, platform-independent** application packaging, ELF64 metadata embedding, publisher identity verification, static capability auditing, and dynamic launcher registration contract for DinoForgeOS across `x86_64`, `aarch64`, and `riscv64`.
 
-Implemented in [`runtime/app-registry`](../runtime/app-registry) (`#![no_std]`, zero heap allocation) and wired directly into [`runtime/loom-ui`](../runtime/loom-ui) and [`/services/sessiond`](../user/bin/src/bin/sessiond.rs).
+Implemented in [`runtime/app-registry`](../runtime/app-registry) (`#![no_std]`, zero heap allocation) and wired directly into [`runtime/loom-ui`](../runtime/loom-ui) and [`/services/sessiond`](../user/bin/src/bin/sessiond/main.rs).
 
 ---
 

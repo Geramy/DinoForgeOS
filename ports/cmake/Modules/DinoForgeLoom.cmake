@@ -87,6 +87,9 @@ if(NOT DEFINED STAGE_DIR OR NOT DEFINED OUTPUT_LBIN)
 endif()
 
 file(GLOB _loom_objs LIST_DIRECTORIES false "${STAGE_DIR}/*.loom")
+if(NOT _loom_objs AND DEFINED FALLBACK_STAGE_DIR)
+  file(GLOB _loom_objs LIST_DIRECTORIES false "${FALLBACK_STAGE_DIR}/*.loom")
+endif()
 list(SORT _loom_objs)
 list(LENGTH _loom_objs _obj_count)
 
@@ -99,13 +102,7 @@ file(MAKE_DIRECTORY "${_out_dir}")
 
 if(_obj_count EQUAL 1)
   list(GET _loom_objs 0 _single_obj)
-  execute_process(
-    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_single_obj}" "${OUTPUT_LBIN}"
-    RESULT_VARIABLE _cp_rc
-  )
-  if(NOT _cp_rc EQUAL 0)
-    message(FATAL_ERROR "[loomc] Failed to materialize ${_single_obj} -> ${OUTPUT_LBIN}")
-  endif()
+  file(COPY_FILE "${_single_obj}" "${OUTPUT_LBIN}")
 else()
   # Multi-kernel shader file: concatenate code objects into a single .lbin bundle.
   file(REMOVE "${OUTPUT_LBIN}")
@@ -185,16 +182,35 @@ function(add_loom_shader)
       set(_stage_dir "${LOOM_OUTPUT_DIR}/.stage/${_isa}/${_src_stem}")
       set(_lbin_out "${LOOM_OUTPUT_DIR}/${_isa}/${_src_stem}.lbin")
 
-      add_custom_command(
-        OUTPUT "${_lbin_out}"
-        COMMAND "${CMAKE_COMMAND}" -E rm -rf "${_stage_dir}"
-        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_stage_dir}"
-        COMMAND "${_loomc_bin}" --target "${_isa}" --input "${_abs_src}" --out "${_stage_dir}" ${_inspect_arg}
-        COMMAND "${CMAKE_COMMAND}" "-DSTAGE_DIR=${_stage_dir}" "-DOUTPUT_LBIN=${_lbin_out}" -P "${_lbin_packer}"
-        DEPENDS "${_abs_src}" ${LOOM_DEPENDS}
-        COMMENT "[loomc] Compiling ${_src_name} -> ${_isa} (${_src_stem}.lbin)"
-        VERBATIM
-      )
+      if(CMAKE_HOST_SYSTEM_NAME MATCHES "^DinoForge" OR "${_loomc_bin}" STREQUAL "/bin/loomc")
+        string(REGEX REPLACE "[^A-Za-z0-9_]" "_" _isa_tok "${_isa}")
+        set(_df_stage_rel "tmp/lm_${_isa_tok}_${_src_stem}")
+        string(LENGTH "${_df_stage_rel}" _df_len)
+        if(_df_len GREATER 32)
+          string(SUBSTRING "${_df_stage_rel}" 0 32 _df_stage_rel)
+        endif()
+        add_custom_command(
+          OUTPUT "${_lbin_out}"
+          COMMAND "${CMAKE_COMMAND}" -E make_directory "${_df_stage_rel}"
+          COMMAND "${CMAKE_COMMAND}" -E make_directory "${_stage_dir}"
+          COMMAND "${_loomc_bin}" "${_isa}" "${_abs_src}" "${_df_stage_rel}"
+          COMMAND "${CMAKE_COMMAND}" "-DSTAGE_DIR=${_df_stage_rel}" "-DFALLBACK_STAGE_DIR=${CMAKE_CURRENT_BINARY_DIR}" "-DOUTPUT_LBIN=${_lbin_out}" -P "${_lbin_packer}"
+          DEPENDS "${_abs_src}" ${LOOM_DEPENDS}
+          COMMENT "[loomc] Compiling ${_src_name} -> ${_isa} (${_src_stem}.lbin)"
+          VERBATIM
+        )
+      else()
+        add_custom_command(
+          OUTPUT "${_lbin_out}"
+          COMMAND "${CMAKE_COMMAND}" -E rm -rf "${_stage_dir}"
+          COMMAND "${CMAKE_COMMAND}" -E make_directory "${_stage_dir}"
+          COMMAND "${_loomc_bin}" --target "${_isa}" --input "${_abs_src}" --out "${_stage_dir}" ${_inspect_arg}
+          COMMAND "${CMAKE_COMMAND}" "-DSTAGE_DIR=${_stage_dir}" "-DOUTPUT_LBIN=${_lbin_out}" -P "${_lbin_packer}"
+          DEPENDS "${_abs_src}" ${LOOM_DEPENDS}
+          COMMENT "[loomc] Compiling ${_src_name} -> ${_isa} (${_src_stem}.lbin)"
+          VERBATIM
+        )
+      endif()
       list(APPEND _all_lbin_outputs "${_lbin_out}")
     endforeach()
   endforeach()

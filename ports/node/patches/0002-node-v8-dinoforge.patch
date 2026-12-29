@@ -1,0 +1,961 @@
+diff -ruN a/deps/openssl/openssl/crypto/mem_sec.c b/deps/openssl/openssl/crypto/mem_sec.c
+--- a/deps/openssl/openssl/crypto/mem_sec.c	2026-12-27 18:22:16
++++ b/deps/openssl/openssl/crypto/mem_sec.c	2026-12-28 22:45:00
+@@ -56,7 +56,7 @@
+ #endif
+ #if defined(OPENSSL_SYS_LINUX)
+ #include <sys/syscall.h>
+-#if defined(SYS_mlock2)
++#if defined(SYS_mlock2) && !defined(__dinoforge__)
+ #include <linux/mman.h>
+ #include <errno.h>
+ #endif
+diff -ruN a/deps/v8/src/base/build_config.h b/deps/v8/src/base/build_config.h
+--- a/deps/v8/src/base/build_config.h	2026-12-27 18:22:16
++++ b/deps/v8/src/base/build_config.h	2026-12-28 22:45:00
+@@ -35,12 +35,18 @@
+ #define V8_HAS_PTHREAD_JIT_WRITE_PROTECT 0
+ #endif
+ 
+-#if defined(V8_OS_LINUX) && defined(V8_HOST_ARCH_X64)
++#if defined(V8_OS_LINUX) && defined(V8_HOST_ARCH_X64) && !defined(__dinoforge__)
+ #define V8_HAS_PKU_JIT_WRITE_PROTECT 1
+ #else
+ #define V8_HAS_PKU_JIT_WRITE_PROTECT 0
+ #endif
+ 
++#if defined(__dinoforge__)
++#define V8_HAS_DINOFORGE_WX_WRITE_PROTECT 1
++#else
++#define V8_HAS_DINOFORGE_WX_WRITE_PROTECT 0
++#endif
++
+ #if defined(V8_TARGET_ARCH_IA32) || defined(V8_TARGET_ARCH_X64)
+ #define V8_TARGET_ARCH_STORES_RETURN_ADDRESS_ON_STACK true
+ #else
+diff -ruN a/deps/v8/src/base/page-allocator.cc b/deps/v8/src/base/page-allocator.cc
+--- a/deps/v8/src/base/page-allocator.cc	2026-12-27 18:22:16
++++ b/deps/v8/src/base/page-allocator.cc	2026-12-29 01:33:00
+@@ -95,7 +95,7 @@
+ };
+ 
+ bool PageAllocator::CanAllocateSharedPages() {
+-#ifdef V8_OS_LINUX
++#if defined(V8_OS_LINUX) && !defined(__dinoforge__)
+   return true;
+ #else
+   return false;
+@@ -104,7 +104,7 @@
+ 
+ std::unique_ptr<v8::PageAllocator::SharedMemory>
+ PageAllocator::AllocateSharedPages(size_t size, const void* original_address) {
+-#ifdef V8_OS_LINUX
++#if defined(V8_OS_LINUX) && !defined(__dinoforge__)
+   void* ptr =
+       base::OS::AllocateShared(size, base::OS::MemoryPermission::kReadWrite);
+   CHECK_NOT_NULL(ptr);
+@@ -123,7 +123,7 @@
+ 
+ void* PageAllocator::RemapShared(void* old_address, void* new_address,
+                                  size_t size) {
+-#ifdef V8_OS_LINUX
++#if defined(V8_OS_LINUX) && !defined(__dinoforge__)
+   return base::OS::RemapShared(old_address, new_address, size);
+ #else
+   return nullptr;
+diff -ruN a/deps/v8/src/base/cpu.cc b/deps/v8/src/base/cpu.cc
+--- a/deps/v8/src/base/cpu.cc	2026-12-27 18:22:16
++++ b/deps/v8/src/base/cpu.cc	2026-12-28 22:45:00
+@@ -11,8 +11,10 @@
+ #if V8_LIBC_MSVCRT
+ #include <intrin.h>  // __cpuid()
+ #endif
+-#if V8_OS_LINUX
++#if V8_OS_LINUX && !defined(__dinoforge__)
+ #include <linux/auxvec.h>  // AT_HWCAP
++#elif defined(__dinoforge__)
++#include <sys/auxv.h>
+ #endif
+ #if V8_GLIBC_PREREQ(2, 16) || V8_OS_ANDROID
+ #include <sys/auxv.h>  // getauxval()
+diff -ruN a/deps/v8/src/base/platform/platform-posix.cc b/deps/v8/src/base/platform/platform-posix.cc
+--- a/deps/v8/src/base/platform/platform-posix.cc	2026-12-27 18:22:16
++++ b/deps/v8/src/base/platform/platform-posix.cc	2026-12-28 22:45:00
+@@ -39,6 +39,9 @@
+ #include "src/base/lazy-instance.h"
+ #include "src/base/macros.h"
+ #include "src/base/platform/platform-posix.h"
++#ifdef __dinoforge__
++#include "src/base/platform/platform-dinoforge.h"
++#endif
+ #include "src/base/platform/platform.h"
+ #include "src/base/platform/time.h"
+ #include "src/base/utils/random-number-generator.h"
+@@ -209,7 +212,11 @@
+     case OS::MemoryPermission::kReadWrite:
+       return PROT_READ | PROT_WRITE;
+     case OS::MemoryPermission::kReadWriteExecute:
++#ifdef __dinoforge__
++      return PROT_READ | PROT_EXEC;
++#else
+       return PROT_READ | PROT_WRITE | PROT_EXEC;
++#endif
+     case OS::MemoryPermission::kReadExecute:
+       return PROT_READ | PROT_EXEC;
+   }
+@@ -421,6 +428,43 @@
+   DCHECK_EQ(0, size % page_size);
+   DCHECK_EQ(0, alignment % page_size);
+   hint = AlignedAddress(hint, alignment);
++#ifdef __dinoforge__
++  if (size == 0) return nullptr;
++  void* direct = base::Allocate(hint, size, access, PageType::kPrivate);
++  if (direct != nullptr &&
++      (reinterpret_cast<uintptr_t>(direct) & (alignment - 1)) == 0) {
++    DinoForgeTrackMmap(direct, size);
++    return direct;
++  }
++  if (direct != nullptr) {
++    (void)munmap(direct, size);
++  }
++  for (int attempt = 0; attempt < 16; ++attempt) {
++    void* probe_hint = AlignedAddress(
++        attempt == 0 ? hint : GetRandomMmapAddr(), alignment);
++    size_t req = RoundUp(size + (alignment - page_size), page_size);
++    void* result = base::Allocate(probe_hint, req, access, PageType::kPrivate);
++    if (result == nullptr) return nullptr;
++    uintptr_t base = reinterpret_cast<uintptr_t>(result);
++    uintptr_t aligned_base = RoundUp(base, alignment);
++    if (aligned_base == base && req == size) {
++      DinoForgeTrackMmap(result, size);
++      return result;
++    }
++    (void)munmap(result, req);
++    void* exact = base::Allocate(reinterpret_cast<void*>(aligned_base), size,
++                                 access, PageType::kPrivate);
++    if (exact != nullptr &&
++        (reinterpret_cast<uintptr_t>(exact) & (alignment - 1)) == 0) {
++      DinoForgeTrackMmap(exact, size);
++      return exact;
++    }
++    if (exact != nullptr) {
++      (void)munmap(exact, size);
++    }
++  }
++  return nullptr;
++#else
+   // Add the maximum misalignment so we are guaranteed an aligned base address.
+   size_t request_size = size + (alignment - page_size);
+   request_size = RoundUp(request_size, OS::AllocatePageSize());
+@@ -447,19 +491,31 @@
+ 
+   DCHECK_EQ(size, request_size);
+   return static_cast<void*>(aligned_base);
++#endif
+ }
+ 
+ // static
+ void* OS::AllocateShared(size_t size, MemoryPermission access) {
+   DCHECK_EQ(0, size % AllocatePageSize());
++#ifdef __dinoforge__
++  void* result = base::Allocate(nullptr, size, access, PageType::kShared);
++  if (result != nullptr) DinoForgeTrackMmap(result, size);
++  return result;
++#else
+   return base::Allocate(nullptr, size, access, PageType::kShared);
++#endif
+ }
+ 
+ // static
+ void OS::Free(void* address, size_t size) {
+   DCHECK_EQ(0, reinterpret_cast<uintptr_t>(address) % AllocatePageSize());
+   DCHECK_EQ(0, size % AllocatePageSize());
++#ifdef __dinoforge__
++  DinoForgeWxClearRange(reinterpret_cast<uintptr_t>(address), size);
++  CHECK_EQ(0, DinoForgeMunmapSafe(address, size));
++#else
+   CHECK_EQ(0, munmap(address, size));
++#endif
+ }
+ 
+ // Darwin specific implementation in platform-darwin.cc.
+@@ -479,14 +535,23 @@
+ // static
+ void OS::FreeShared(void* address, size_t size) {
+   DCHECK_EQ(0, size % AllocatePageSize());
++#ifdef __dinoforge__
++  CHECK_EQ(0, DinoForgeMunmapSafe(address, size));
++#else
+   CHECK_EQ(0, munmap(address, size));
++#endif
+ }
+ 
+ // static
+ void OS::Release(void* address, size_t size) {
+   DCHECK_EQ(0, reinterpret_cast<uintptr_t>(address) % CommitPageSize());
+   DCHECK_EQ(0, size % CommitPageSize());
++#ifdef __dinoforge__
++  DinoForgeWxClearRange(reinterpret_cast<uintptr_t>(address), size);
++  CHECK_EQ(0, DinoForgeMunmapSafe(address, size));
++#else
+   CHECK_EQ(0, munmap(address, size));
++#endif
+ }
+ 
+ // static
+@@ -494,6 +559,27 @@
+   DCHECK_EQ(0, reinterpret_cast<uintptr_t>(address) % CommitPageSize());
+   DCHECK_EQ(0, size % CommitPageSize());
+ 
++#ifdef __dinoforge__
++  if (size == 0) return true;
++  if (access == OS::MemoryPermission::kNoAccess ||
++      access == OS::MemoryPermission::kNoAccessWillJitLater) {
++    DinoForgeWxClearRange(reinterpret_cast<uintptr_t>(address), size);
++  }
++  int prot = GetProtectionFromMemoryPermission(access);
++  int ret = 0;
++  if (access == OS::MemoryPermission::kReadExecute ||
++      access == OS::MemoryPermission::kReadWriteExecute) {
++    ret = DinoForgeWxApplyExecProtect(reinterpret_cast<uintptr_t>(address),
++                                      size);
++  } else {
++    ret = mprotect(address, size, prot);
++  }
++  if (ret != 0 && errno != ENOMEM) {
++    fprintf(stderr, "[v8-df] mprotect(%p, 0x%zx, 0x%x) failed errno=%d\n",
++            address, size, prot, errno);
++    CHECK_EQ(ENOMEM, errno);
++  }
++#else
+   int prot = GetProtectionFromMemoryPermission(access);
+   int ret = mprotect(address, size, prot);
+ 
+@@ -502,6 +588,7 @@
+   // using an invalid mapping) so attempt to catch that here to facilitate
+   // debugging of these failures.
+   if (ret != 0) CHECK_EQ(ENOMEM, errno);
++#endif
+ 
+   // MacOS 11.2 on Apple Silicon refuses to switch permissions from
+   // rwx to none. Just use madvise instead.
+@@ -1081,8 +1168,12 @@
+ 
+ bool AddressSpaceReservation::FreeShared(void* address, size_t size) {
+   DCHECK(Contains(address, size));
++#ifdef __dinoforge__
++  return OS::DecommitPages(address, size);
++#else
+   return mmap(address, size, PROT_NONE, MAP_FIXED | MAP_ANONYMOUS | MAP_PRIVATE,
+               -1, 0) == address;
++#endif
+ }
+ 
+ bool AddressSpaceReservation::SetPermissions(void* address, size_t size,
+@@ -1155,10 +1246,14 @@
+   static_assert(Thread::kMaxThreadNameLength <= kMaxNameLength);
+   dynamic_pthread_setname_np(name);
+ #elif defined(PR_SET_NAME)
++#ifndef __dinoforge__
+   prctl(PR_SET_NAME,
+         reinterpret_cast<unsigned long>(name),  // NOLINT
+         0, 0, 0);
++#else
++  USE(name);
+ #endif
++#endif
+ }
+ 
+ static void* ThreadEntry(void* arg) {
+@@ -1335,6 +1430,11 @@
+ 
+ // static
+ Stack::StackSlot Stack::ObtainCurrentThreadStackStart() {
++#ifdef __dinoforge__
++  if (DinoForgeIsMainThread()) {
++    return DinoForgeMainThreadStackStart();
++  }
++#endif
+   pthread_attr_t attr;
+   int error = pthread_getattr_np(pthread_self(), &attr);
+   if (error) {
+diff -ruN a/deps/v8/src/common/code-memory-access-inl.h b/deps/v8/src/common/code-memory-access-inl.h
+--- a/deps/v8/src/common/code-memory-access-inl.h	2026-12-27 18:22:16
++++ b/deps/v8/src/common/code-memory-access-inl.h	2026-12-28 22:45:00
+@@ -17,6 +17,9 @@
+ #if V8_HAS_PTHREAD_JIT_WRITE_PROTECT
+ #include "src/base/platform/platform.h"
+ #endif
++#if V8_HAS_DINOFORGE_WX_WRITE_PROTECT
++#include "src/base/platform/platform-dinoforge.h"
++#endif
+ 
+ namespace v8 {
+ namespace internal {
+@@ -46,7 +49,13 @@
+       page_ref_(ThreadIsolation::LookupJitPage(addr, size)),
+       allocation_(source == JitAllocationSource::kRegister
+                       ? page_ref_->RegisterAllocation(addr, size, type)
+-                      : page_ref_->LookupAllocation(addr, size, type)) {}
++                      : page_ref_->LookupAllocation(addr, size, type)) {
++#if V8_HAS_DINOFORGE_WX_WRITE_PROTECT
++  if (!v8_flags.jitless) {
++    df_wx_scope_.Enable(addr, size);
++  }
++#endif
++}
+ 
+ WritableJitAllocation::WritableJitAllocation(
+     Address addr, size_t size, ThreadIsolation::JitAllocationType type)
+@@ -82,7 +91,14 @@
+           ThreadIsolation::JitAllocationType::kWasmJumpTable)),
+       far_jump_table_(jump_table_pages_.first.LookupAllocation(
+           far_jump_table_address, far_jump_table_size,
+-          ThreadIsolation::JitAllocationType::kWasmFarJumpTable)) {}
++          ThreadIsolation::JitAllocationType::kWasmFarJumpTable)) {
++#if V8_HAS_DINOFORGE_WX_WRITE_PROTECT
++  if (!v8_flags.jitless) {
++    df_wx_scope_jump_.Enable(jump_table_address, jump_table_size);
++    df_wx_scope_far_.Enable(far_jump_table_address, far_jump_table_size);
++  }
++#endif
++}
+ 
+ template <typename T, size_t offset>
+ void WritableJitAllocation::WriteHeaderSlot(T value) {
+@@ -165,7 +181,13 @@
+ 
+ WritableJitPage::WritableJitPage(Address addr, size_t size)
+     : write_scope_("WritableJitPage"),
+-      page_ref_(ThreadIsolation::LookupJitPage(addr, size)) {}
++      page_ref_(ThreadIsolation::LookupJitPage(addr, size)) {
++#if V8_HAS_DINOFORGE_WX_WRITE_PROTECT
++  if (!v8_flags.jitless) {
++    df_wx_scope_.Enable(addr, size);
++  }
++#endif
++}
+ 
+ WritableJitAllocation WritableJitPage::LookupAllocationContaining(
+     Address addr) {
+@@ -272,8 +294,11 @@
+   }
+ }
+ 
+-#else  // !V8_HAS_PTHREAD_JIT_WRITE_PROTECT && !V8_TRY_USE_PKU_JIT_WRITE_PROTECT
++#elif V8_HAS_DINOFORGE_WX_WRITE_PROTECT
+ 
++// Global RwxMemoryWriteScope is intentionally a no-op on DinoForgeOS: W^X writes
++// transition only the targeted allocation/page range via DinoForgeWxScope so
++// unrelated executable pages across threads never lose PROT_EXEC.
+ // static
+ bool RwxMemoryWriteScope::IsSupported() { return false; }
+ 
+@@ -283,6 +308,17 @@
+ // static
+ void RwxMemoryWriteScope::SetExecutable() {}
+ 
++#else  // !V8_HAS_PTHREAD_JIT_WRITE_PROTECT && !V8_TRY_USE_PKU_JIT_WRITE_PROTECT && !V8_HAS_DINOFORGE_WX_WRITE_PROTECT
++
++// static
++bool RwxMemoryWriteScope::IsSupported() { return false; }
++
++// static
++void RwxMemoryWriteScope::SetWritable() {}
++
++// static
++void RwxMemoryWriteScope::SetExecutable() {}
++
+ #endif  // V8_HAS_PTHREAD_JIT_WRITE_PROTECT
+ 
+ }  // namespace internal
+diff -ruN a/deps/v8/src/heap/heap.cc b/deps/v8/src/heap/heap.cc
+--- a/deps/v8/src/heap/heap.cc	2026-12-27 18:22:16
++++ b/deps/v8/src/heap/heap.cc	2026-12-28 22:45:00
+@@ -21,6 +21,9 @@
+ #include "src/base/optional.h"
+ #include "src/base/platform/memory.h"
+ #include "src/base/platform/mutex.h"
++#if V8_HAS_DINOFORGE_WX_WRITE_PROTECT
++#include "src/base/platform/platform-dinoforge.h"
++#endif
+ #include "src/base/utils/random-number-generator.h"
+ #include "src/builtins/accessors.h"
+ #include "src/codegen/assembler-inl.h"
+@@ -7569,7 +7572,46 @@
+ 
+ CodePageMemoryModificationScopeForDebugging::
+     ~CodePageMemoryModificationScopeForDebugging() {}
++
++#elif V8_HAS_DINOFORGE_WX_WRITE_PROTECT
++
++CodePageMemoryModificationScopeForDebugging::
++    CodePageMemoryModificationScopeForDebugging(Heap* heap,
++                                                VirtualMemory* reservation,
++                                                base::AddressRegion region) {
++#if !defined(DEBUG) && !defined(VERIFY_HEAP) && !defined(USE_SIMULATOR)
++  UNREACHABLE();
++#else
++  if (!v8_flags.jitless && region.size() > 0) {
++    df_wx_addr_ = region.begin();
++    df_wx_size_ = region.size();
++    base::DinoForgeWxBeginWriteRange(df_wx_addr_, df_wx_size_);
++  }
++#endif
++}
++
++CodePageMemoryModificationScopeForDebugging::
++    CodePageMemoryModificationScopeForDebugging(MemoryChunkMetadata* chunk) {
++#if !defined(DEBUG) && !defined(VERIFY_HEAP) && !defined(USE_SIMULATOR)
++  UNREACHABLE();
++#else
++  if (!v8_flags.jitless && chunk != nullptr &&
++      chunk->Chunk()->IsFlagSet(MemoryChunk::IS_EXECUTABLE) &&
++      chunk->area_size() > 0) {
++    df_wx_addr_ = chunk->area_start();
++    df_wx_size_ = chunk->area_size();
++    base::DinoForgeWxBeginWriteRange(df_wx_addr_, df_wx_size_);
++  }
++#endif
++}
+ 
++CodePageMemoryModificationScopeForDebugging::
++    ~CodePageMemoryModificationScopeForDebugging() {
++  if (df_wx_size_ > 0) {
++    base::DinoForgeWxEndWriteRange(df_wx_addr_, df_wx_size_);
++  }
++}
++
+ #else  // V8_HEAP_USE_PTHREAD_JIT_WRITE_PROTECT ||
+        // V8_HEAP_USE_PKU_JIT_WRITE_PROTECT
+ 
+diff -ruN a/deps/v8/src/heap/mutable-page.h b/deps/v8/src/heap/mutable-page.h
+--- a/deps/v8/src/heap/mutable-page.h	2026-12-27 18:22:16
++++ b/deps/v8/src/heap/mutable-page.h	2026-12-28 22:45:00
+@@ -192,9 +192,14 @@
+     DCHECK(!V8_HEAP_USE_PTHREAD_JIT_WRITE_PROTECT);
+     // On MacOS on ARM64 RWX permissions are allowed to be set only when
+     // fast W^X is enabled (see V8_HEAP_USE_PTHREAD_JIT_WRITE_PROTECT).
++#if V8_HAS_DINOFORGE_WX_WRITE_PROTECT
++    return v8_flags.jitless ? PageAllocator::kReadWrite
++                            : PageAllocator::kReadExecute;
++#else
+     return !V8_HAS_PTHREAD_JIT_WRITE_PROTECT && !v8_flags.jitless
+                ? PageAllocator::kReadWriteExecute
+                : PageAllocator::kReadWrite;
++#endif
+   }
+ 
+   heap::ListNode<MutablePageMetadata>& list_node() { return list_node_; }
+diff -ruN a/deps/v8/src/trap-handler/trap-handler.h b/deps/v8/src/trap-handler/trap-handler.h
+--- a/deps/v8/src/trap-handler/trap-handler.h	2026-12-27 18:22:16
++++ b/deps/v8/src/trap-handler/trap-handler.h	2026-12-28 22:45:00
+@@ -17,8 +17,11 @@
+ namespace internal {
+ namespace trap_handler {
+ 
++// DinoForgeOS: use explicit Wasm bounds checks rather than SIGSEGV handler.
++#if defined(__dinoforge__)
++#define V8_TRAP_HANDLER_SUPPORTED false
+ // X64 on Linux, Windows, MacOS, FreeBSD.
+-#if V8_HOST_ARCH_X64 && V8_TARGET_ARCH_X64 &&                        \
++#elif V8_HOST_ARCH_X64 && V8_TARGET_ARCH_X64 &&                        \
+     ((V8_OS_LINUX && !V8_OS_ANDROID) || V8_OS_WIN || V8_OS_DARWIN || \
+      V8_OS_FREEBSD)
+ #define V8_TRAP_HANDLER_SUPPORTED true
+diff -ruN a/deps/v8/src/wasm/wasm-code-manager.cc b/deps/v8/src/wasm/wasm-code-manager.cc
+--- a/deps/v8/src/wasm/wasm-code-manager.cc	2026-12-27 18:22:16
++++ b/deps/v8/src/wasm/wasm-code-manager.cc	2026-12-28 22:45:00
+@@ -1908,9 +1908,14 @@
+       break;
+     }
+   }
++#if V8_HAS_DINOFORGE_WX_WRITE_PROTECT
++  // DinoForgeOS enforces strict W^X via VmoProtect (never RWX).
++  PageAllocator::Permission permission = PageAllocator::kReadExecute;
++#else
+   // Allocate with RWX permissions; this will be restricted via PKU if
+   // available and enabled.
+   PageAllocator::Permission permission = PageAllocator::kReadWriteExecute;
++#endif
+ 
+   bool success = false;
+   if (MemoryProtectionKeysEnabled()) {
+diff -ruN a/src/crypto/crypto_context.cc b/src/crypto/crypto_context.cc
+--- a/src/crypto/crypto_context.cc	2026-12-27 18:22:16
++++ b/src/crypto/crypto_context.cc	2026-12-28 22:45:00
+@@ -794,6 +794,9 @@
+   if (!cert_file.empty()) {
+     LoadCertsFromFile(system_store_certs, cert_file.c_str());
+   }
++#ifdef __dinoforge__
++  LoadCertsFromFile(system_store_certs, "/etc/ssl/certs/ca-certificates.crt");
++#endif
+ 
+   if (!cert_dir.empty()) {
+     LoadCertsFromDir(system_store_certs, cert_dir.c_str());
+diff -ruN a/src/node_credentials.cc b/src/node_credentials.cc
+--- a/src/node_credentials.cc	2026-12-27 18:22:16
++++ b/src/node_credentials.cc	2026-12-28 22:45:00
+@@ -12,7 +12,7 @@
+ #if !defined(_MSC_VER)
+ #include <unistd.h>  // setuid, getuid
+ #endif
+-#ifdef __linux__
++#if defined(__linux__) && !defined(__dinoforge__)
+ #include <dlfcn.h>  // dlsym()
+ #include <linux/capability.h>
+ #include <sys/auxv.h>
+@@ -35,7 +35,7 @@
+   // we can guarantee that this function is always usable
+   // and returns the correct value,  e.g. even in static
+   // initialization code in other files.
+-#ifdef __linux__
++#if defined(__linux__) && !defined(__dinoforge__)
+   static const bool value = getauxval(AT_SECURE);
+   return value;
+ #else
+@@ -45,7 +45,7 @@
+ 
+ namespace credentials {
+ 
+-#if defined(__linux__)
++#if defined(__linux__) && !defined(__dinoforge__)
+ // Returns true if the current process only has the passed-in capability.
+ static bool HasOnly(int capability) {
+   DCHECK(cap_valid(capability));
+@@ -73,7 +73,7 @@
+ // setuid root then lookup will not be allowed.
+ bool SafeGetenv(const char* key, std::string* text, Environment* env) {
+ #if !defined(__CloudABI__) && !defined(_WIN32)
+-#if defined(__linux__)
++#if defined(__linux__) && !defined(__dinoforge__)
+   if ((!HasOnly(CAP_NET_BIND_SERVICE) && linux_at_secure()) ||
+       getuid() != geteuid() || getgid() != getegid())
+ #else
+diff -ruN a/src/node_metadata.cc b/src/node_metadata.cc
+--- a/src/node_metadata.cc	2026-12-27 18:22:16
++++ b/src/node_metadata.cc	2026-12-28 22:45:00
+@@ -205,6 +205,10 @@
+ #endif  // NODE_HAS_RELEASE_URLS
+ }
+ 
++#ifdef __dinoforge__
++Metadata::Metadata() : arch(NODE_ARCH), platform("dinoforge") {}
++#else
+ Metadata::Metadata() : arch(NODE_ARCH), platform(NODE_PLATFORM) {}
++#endif
+ 
+ }  // namespace node
+diff -ruN a/src/node_main.cc b/src/node_main.cc
+--- a/src/node_main.cc	2026-12-27 18:22:16
++++ b/src/node_main.cc	2026-12-28 22:45:00
+@@ -20,7 +20,11 @@
+ // USE OR OTHER DEALINGS IN THE SOFTWARE.
+ 
+ #include "node.h"
+-#include <cstdio>
++#ifdef __dinoforge__
++#include <cstring>
++#include <string>
++#include <vector>
++#endif
+ 
+ #ifdef _WIN32
+ #include <windows.h>
+@@ -93,7 +97,78 @@
+ #else
+ // UNIX
+ 
++#ifdef __dinoforge__
++extern "C" {
++__attribute__((weak)) extern void (*const __init_array_start[])(void);
++__attribute__((weak)) extern void (*const __init_array_end[])(void);
++}
++static volatile bool g_df_main_init_ran = false;
++__attribute__((constructor(101))) static void df_mark_init_ran() {
++  g_df_main_init_ran = true;
++}
++static void df_ensure_main_init_array() {
++  if (g_df_main_init_ran) return;
++  g_df_main_init_ran = true;
++  if (__init_array_start && __init_array_end) {
++    for (auto fn = __init_array_start; fn < __init_array_end; ++fn) {
++      if (*fn) (*fn)();
++    }
++  }
++}
++static void df_normalize_spawn_argv(int& argc, char**& argv) {
++  auto ends_with_node = [](const char* s) -> bool {
++    if (!s) return false;
++    size_t len = std::strlen(s);
++    if (len == 4 && std::strcmp(s, "node") == 0) return true;
++    if (len > 5 && std::strcmp(s + len - 5, "/node") == 0) return true;
++    return false;
++  };
++  if (argc > 0 && argv != nullptr && ends_with_node(argv[0])) {
++    return;
++  }
++  static std::vector<std::string> g_df_arg_storage;
++  static std::vector<char*> g_df_argv_ptrs;
++  g_df_arg_storage.clear();
++  g_df_argv_ptrs.clear();
++  g_df_arg_storage.emplace_back("/bin/node");
++  for (int i = 0; i < argc; ++i) {
++    const char* tok = (argv && argv[i]) ? argv[i] : "";
++    size_t tlen = std::strlen(tok);
++    if (tlen > 0 && tok[0] == '"') {
++      std::string joined(tok + 1);
++      if (tlen >= 2 && tok[tlen - 1] == '"') {
++        joined.pop_back();
++      } else {
++        while (i + 1 < argc) {
++          const char* nxt = (argv && argv[i + 1]) ? argv[++i] : "";
++          size_t nlen = std::strlen(nxt);
++          joined.push_back(' ');
++          if (nlen > 0 && nxt[nlen - 1] == '"') {
++            joined.append(nxt, nlen - 1);
++            break;
++          }
++          joined.append(nxt, nlen);
++        }
++      }
++      g_df_arg_storage.push_back(std::move(joined));
++    } else {
++      g_df_arg_storage.emplace_back(tok);
++    }
++  }
++  for (auto& s : g_df_arg_storage) {
++    g_df_argv_ptrs.push_back(const_cast<char*>(s.c_str()));
++  }
++  g_df_argv_ptrs.push_back(nullptr);
++  argc = static_cast<int>(g_df_arg_storage.size());
++  argv = g_df_argv_ptrs.data();
++}
++#endif
++
+ int main(int argc, char* argv[]) {
++#ifdef __dinoforge__
++  df_ensure_main_init_array();
++  df_normalize_spawn_argv(argc, argv);
++#endif
+   return node::Start(argc, argv);
+ }
+ #endif
+diff -ruN a/deps/v8/src/heap/heap.h b/deps/v8/src/heap/heap.h
+--- a/deps/v8/src/heap/heap.h	2026-12-27 18:22:16
++++ b/deps/v8/src/heap/heap.h	2026-12-28 22:45:00
+@@ -2572,6 +2572,9 @@
+  private:
+ #if V8_HEAP_USE_PTHREAD_JIT_WRITE_PROTECT || V8_HEAP_USE_PKU_JIT_WRITE_PROTECT
+   RwxMemoryWriteScope rwx_write_scope_;
++#elif V8_HAS_DINOFORGE_WX_WRITE_PROTECT
++  uintptr_t df_wx_addr_ = 0;
++  size_t df_wx_size_ = 0;
+ #endif
+ };
+ 
+diff -ruN a/deps/v8/third_party/abseil-cpp/absl/base/internal/direct_mmap.h b/deps/v8/third_party/abseil-cpp/absl/base/internal/direct_mmap.h
+--- a/deps/v8/third_party/abseil-cpp/absl/base/internal/direct_mmap.h	2026-12-27 18:22:16
++++ b/deps/v8/third_party/abseil-cpp/absl/base/internal/direct_mmap.h	2026-12-28 22:45:00
+@@ -33,7 +33,9 @@
+ #include <syscall.h>
+ #endif
+ 
++#ifndef __dinoforge__
+ #include <linux/unistd.h>
++#endif
+ #include <unistd.h>
+ #include <cerrno>
+ #include <cstdarg>
+diff -ruN a/deps/v8/third_party/abseil-cpp/absl/base/internal/spinlock_linux.inc b/deps/v8/third_party/abseil-cpp/absl/base/internal/spinlock_linux.inc
+--- a/deps/v8/third_party/abseil-cpp/absl/base/internal/spinlock_linux.inc	2026-12-27 18:22:16
++++ b/deps/v8/third_party/abseil-cpp/absl/base/internal/spinlock_linux.inc	2026-12-28 22:45:00
+@@ -14,7 +14,19 @@
+ //
+ // This file is a Linux-specific part of spinlock_wait.cc
+ 
++#ifndef __dinoforge__
+ #include <linux/futex.h>
++#else
++#ifndef FUTEX_WAIT
++#define FUTEX_WAIT 0
++#endif
++#ifndef FUTEX_WAKE
++#define FUTEX_WAKE 1
++#endif
++#ifndef FUTEX_PRIVATE_FLAG
++#define FUTEX_PRIVATE_FLAG 128
++#endif
++#endif
+ #include <sys/syscall.h>
+ #include <unistd.h>
+ 
+diff -ruN a/deps/v8/third_party/abseil-cpp/absl/synchronization/internal/futex.h b/deps/v8/third_party/abseil-cpp/absl/synchronization/internal/futex.h
+--- a/deps/v8/third_party/abseil-cpp/absl/synchronization/internal/futex.h	2026-12-27 18:22:16
++++ b/deps/v8/third_party/abseil-cpp/absl/synchronization/internal/futex.h	2026-12-28 22:45:00
+@@ -21,7 +21,7 @@
+ #include <unistd.h>
+ #endif
+ 
+-#ifdef __linux__
++#if defined(__linux__) && !defined(__dinoforge__)
+ #include <linux/futex.h>
+ #include <sys/syscall.h>
+ #endif
+diff -ruN a/deps/v8/third_party/abseil-cpp/absl/crc/internal/cpu_detect.cc b/deps/v8/third_party/abseil-cpp/absl/crc/internal/cpu_detect.cc
+--- a/deps/v8/third_party/abseil-cpp/absl/crc/internal/cpu_detect.cc	2026-12-27 18:22:16
++++ b/deps/v8/third_party/abseil-cpp/absl/crc/internal/cpu_detect.cc	2026-12-28 22:45:00
+@@ -20,7 +20,16 @@
+ #include "absl/base/config.h"
+ 
+ #if defined(__aarch64__) && defined(__linux__)
++#ifndef __dinoforge__
+ #include <asm/hwcap.h>
++#else
++#ifndef HWCAP_PMULL
++#define HWCAP_PMULL (1 << 4)
++#endif
++#ifndef HWCAP_CRC32
++#define HWCAP_CRC32 (1 << 7)
++#endif
++#endif
+ #include <sys/auxv.h>
+ #endif
+ 
+diff -ruN a/deps/v8/third_party/zlib/cpu_features.c b/deps/v8/third_party/zlib/cpu_features.c
+--- a/deps/v8/third_party/zlib/cpu_features.c	2026-12-27 18:22:16
++++ b/deps/v8/third_party/zlib/cpu_features.c	2026-12-28 22:45:00
+@@ -42,7 +42,16 @@
+ #if defined(ARMV8_OS_ANDROID)
+ #include <cpu-features.h>
+ #elif defined(ARMV8_OS_LINUX)
++#ifndef __dinoforge__
+ #include <asm/hwcap.h>
++#else
++#ifndef HWCAP_PMULL
++#define HWCAP_PMULL (1 << 4)
++#endif
++#ifndef HWCAP_CRC32
++#define HWCAP_CRC32 (1 << 7)
++#endif
++#endif
+ #include <sys/auxv.h>
+ #elif defined(ARMV8_OS_FUCHSIA)
+ #include <zircon/features.h>
+diff -ruN a/deps/zlib/cpu_features.c b/deps/zlib/cpu_features.c
+--- a/deps/zlib/cpu_features.c	2026-12-27 18:22:16
++++ b/deps/zlib/cpu_features.c	2026-12-28 22:45:00
+@@ -46,7 +46,16 @@
+ #if defined(ARMV8_OS_ANDROID)
+ #include <cpu-features.h>
+ #elif defined(ARMV8_OS_LINUX)
++#ifndef __dinoforge__
+ #include <asm/hwcap.h>
++#else
++#ifndef HWCAP_PMULL
++#define HWCAP_PMULL (1 << 4)
++#endif
++#ifndef HWCAP_CRC32
++#define HWCAP_CRC32 (1 << 7)
++#endif
++#endif
+ #include <sys/auxv.h>
+ #elif defined(ARMV8_OS_FUCHSIA)
+ #include <zircon/features.h>
+diff -ruN a/deps/v8/src/base/platform/platform-darwin.cc b/deps/v8/src/base/platform/platform-darwin.cc
+--- a/deps/v8/src/base/platform/platform-darwin.cc	2026-12-27 18:22:16
++++ b/deps/v8/src/base/platform/platform-darwin.cc	2026-12-28 22:45:00
+@@ -1,3 +1,4 @@
++#ifdef __APPLE__
+ // Copyright 2012 the V8 project authors. All rights reserved.
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+@@ -238,3 +239,5 @@
+ 
+ }  // namespace base
+ }  // namespace v8
++
++#endif  // __APPLE__
+diff -ruN a/deps/v8/src/base/platform/platform-linux.cc b/deps/v8/src/base/platform/platform-linux.cc
+--- a/deps/v8/src/base/platform/platform-linux.cc	2026-12-27 18:22:16
++++ b/deps/v8/src/base/platform/platform-linux.cc	2026-12-28 22:45:00
+@@ -1,3 +1,4 @@
++#ifndef __APPLE__
+ // Copyright 2012 the V8 project authors. All rights reserved.
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+@@ -349,3 +350,5 @@
+ 
+ }  // namespace base
+ }  // namespace v8
++
++#endif  // !__APPLE__
+diff -ruN a/tools/v8_gypfiles/v8.gyp b/tools/v8_gypfiles/v8.gyp
+--- a/tools/v8_gypfiles/v8.gyp	2026-12-27 18:22:16
++++ b/tools/v8_gypfiles/v8.gyp	2026-12-28 22:45:00
+@@ -1457,6 +1457,8 @@
+           'sources': [
+             '<(V8_ROOT)/src/base/debug/stack_trace_posix.cc',
+             '<(V8_ROOT)/src/base/platform/platform-linux.cc',
++            '<(V8_ROOT)/src/base/platform/platform-darwin.cc',
++            '<(V8_ROOT)/src/base/platform/platform-dinoforge.cc',
+           ],
+           'link_settings': {
+             'libraries': [
+diff -ruN a/deps/v8/src/codegen/arm64/cpu-arm64.cc b/deps/v8/src/codegen/arm64/cpu-arm64.cc
+--- a/deps/v8/src/codegen/arm64/cpu-arm64.cc	2026-12-27 18:22:16
++++ b/deps/v8/src/codegen/arm64/cpu-arm64.cc	2026-12-29 14:05:00
+@@ -50,6 +50,40 @@
+ #if defined(V8_HOST_ARCH_ARM64)
+ #if defined(V8_OS_WIN)
+   ::FlushInstructionCache(GetCurrentProcess(), address, length);
+ #elif defined(V8_OS_DARWIN)
+   sys_icache_invalidate(address, length);
++#elif defined(__dinoforge__)
++  if (length == 0) return;
++  uintptr_t start = reinterpret_cast<uintptr_t>(address);
++  CacheLineSizes sizes;
++  uintptr_t dsize = sizes.dcache_line_size();
++  uintptr_t isize = sizes.icache_line_size();
++  DCHECK_EQ(CountSetBits(dsize, 64), 1);
++  DCHECK_EQ(CountSetBits(isize, 64), 1);
++  uintptr_t dstart = start & ~(dsize - 1);
++  uintptr_t istart = start & ~(isize - 1);
++  uintptr_t end = start + length;
++  if (end < start) {
++    end = ~uintptr_t{0};
++  }
++
++  __asm__ __volatile__(
++      "0:                                \n\t"
++      "dc   cvau, %[dline]               \n\t"
++      "add  %[dline], %[dline], %[dsize] \n\t"
++      "cmp  %[dline], %[end]             \n\t"
++      "b.lt 0b                           \n\t"
++      "dsb  ish                          \n\t"
++      "1:                                \n\t"
++      "ic   ivau, %[iline]               \n\t"
++      "add  %[iline], %[iline], %[isize] \n\t"
++      "cmp  %[iline], %[end]             \n\t"
++      "b.lt 1b                           \n\t"
++      "dsb  ish                          \n\t"
++      "isb                               \n\t"
++      : [dline] "+r"(dstart), [iline] "+r"(istart)
++      : [dsize] "r"(dsize), [isize] "r"(isize), [end] "r"(end)
++      : "cc", "memory");
+ #else
+   // The code below assumes user space cache operations are allowed. The goal
+   // of this routine is to make sure the code generated is visible to the I
+diff -ruN a/deps/v8/src/common/code-memory-access.h b/deps/v8/src/common/code-memory-access.h
+--- a/deps/v8/src/common/code-memory-access.h	2026-12-27 18:22:16
++++ b/deps/v8/src/common/code-memory-access.h	2026-12-28 22:45:00
+@@ -13,6 +13,9 @@
+ #include "src/base/macros.h"
+ #include "src/base/platform/mutex.h"
+ #include "src/heap/mutable-page.h"
++#if V8_HAS_DINOFORGE_WX_WRITE_PROTECT
++#include "src/base/platform/platform-dinoforge.h"
++#endif
+ 
+ namespace v8 {
+ namespace internal {
+@@ -372,7 +375,32 @@
+   friend class WritableJitPage;
+   friend class WritableJitAllocation;
+   friend class WritableJumpTablePair;
++};
++
++#if V8_HAS_DINOFORGE_WX_WRITE_PROTECT
++class DinoForgeWxScope {
++ public:
++  DinoForgeWxScope() = default;
++  ~DinoForgeWxScope() {
++    if (size_ > 0) {
++      base::DinoForgeWxEndWriteRange(addr_, size_);
++    }
++  }
++  void Enable(uintptr_t addr, size_t size) {
++    if (size > 0) {
++      addr_ = addr;
++      size_ = size;
++      base::DinoForgeWxBeginWriteRange(addr_, size_);
++    }
++  }
++  DinoForgeWxScope(const DinoForgeWxScope&) = delete;
++  DinoForgeWxScope& operator=(const DinoForgeWxScope&) = delete;
++
++ private:
++  uintptr_t addr_ = 0;
++  size_t size_ = 0;
+ };
++#endif
+ 
+ // A scope class that temporarily makes the JitAllocation writable. All writes
+ // to executable memory should go through this object since it adds validation
+@@ -444,6 +472,9 @@
+   // WritableJitAllocation for off-heap memory. See ForNonExecutableMemory
+   // above.
+   base::Optional<RwxMemoryWriteScope> write_scope_;
++#if V8_HAS_DINOFORGE_WX_WRITE_PROTECT
++  DinoForgeWxScope df_wx_scope_;
++#endif
+   base::Optional<ThreadIsolation::JitPageReference> page_ref_;
+   const ThreadIsolation::JitAllocation allocation_;
+ 
+@@ -505,6 +536,9 @@
+ 
+  private:
+   RwxMemoryWriteScope write_scope_;
++#if V8_HAS_DINOFORGE_WX_WRITE_PROTECT
++  DinoForgeWxScope df_wx_scope_;
++#endif
+   ThreadIsolation::JitPageReference page_ref_;
+ };
+ 
+@@ -517,6 +551,10 @@
+                                   Address far_jump_table_address,
+                                   size_t far_jump_table_size);
+   RwxMemoryWriteScope write_scope_;
++#if V8_HAS_DINOFORGE_WX_WRITE_PROTECT
++  DinoForgeWxScope df_wx_scope_jump_;
++  DinoForgeWxScope df_wx_scope_far_;
++#endif
+   std::pair<ThreadIsolation::JitPageReference,
+             ThreadIsolation::JitPageReference>
+       jump_table_pages_;
+diff -ruN a/deps/v8/src/flags/flag-definitions.h b/deps/v8/src/flags/flag-definitions.h
+--- a/deps/v8/src/flags/flag-definitions.h	2026-12-27 18:22:16
++++ b/deps/v8/src/flags/flag-definitions.h	2026-12-28 22:45:00
+@@ -1437,11 +1437,19 @@
+             "maximum committed code space for wasm (in MB)")
+ DEFINE_UINT(wasm_max_code_space_size_mb, kDefaultMaxWasmCodeSpaceSizeMb,
+             "maximum size of a single wasm code space")
++#if defined(__dinoforge__)
++DEFINE_BOOL(wasm_tier_up, false,
++            "enable tier up to the optimizing compiler (requires --liftoff to "
++            "have an effect)")
++DEFINE_BOOL(wasm_dynamic_tiering, false,
++            "enable dynamic tier up to the optimizing compiler")
++#else
+ DEFINE_BOOL(wasm_tier_up, true,
+             "enable tier up to the optimizing compiler (requires --liftoff to "
+             "have an effect)")
+ DEFINE_BOOL(wasm_dynamic_tiering, true,
+             "enable dynamic tier up to the optimizing compiler")
++#endif
+ DEFINE_NEG_NEG_IMPLICATION(liftoff, wasm_dynamic_tiering)
+ DEFINE_BOOL(wasm_sync_tier_up, false,
+             "run tier up jobs synchronously for testing")
+@@ -1811,7 +1819,11 @@
+            "number of fixpoint iterations it takes to switch to linear "
+            "ephemeron algorithm")
+ DEFINE_BOOL(trace_concurrent_marking, false, "trace concurrent marking")
++#if defined(__dinoforge__)
++DEFINE_BOOL(concurrent_sweeping, false, "use concurrent sweeping")
++#else
+ DEFINE_BOOL(concurrent_sweeping, true, "use concurrent sweeping")
++#endif
+ DEFINE_NEG_NEG_IMPLICATION(concurrent_sweeping,
+                            concurrent_array_buffer_sweeping)
+ DEFINE_BOOL(parallel_compaction, true, "use parallel compaction")

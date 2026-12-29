@@ -1,0 +1,5 @@
+# Cross-compile for DinoForgeOS (aarch64 or x86_64) using ports/rust-dinoforge:
+#   ./ports/rust-dinoforge/scripts/cargo-dinoforge.sh aarch64 build --release
+#   ./ports/rust-dinoforge/scripts/cargo-dinoforge.sh x86_64 build --release
+[build]
+# target = "aarch64-unknown-dinoforge"

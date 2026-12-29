@@ -52,8 +52,10 @@ set(_DF_AARCH64_FLAGS
   "--target=${DINOFORGE_TARGET_TRIPLE}"
   "-march=armv8-a+simd"
   "-fPIC"
+  "-ftls-model=initial-exec"
   "-D__dinoforge__"
   "-D__DINOFORGE_OS__"
+  "-D_LIBCPP_HAS_MUSL_LIBC"
   "-ffunction-sections"
   "-fdata-sections"
   "-isystem" "${DINOFORGE_SYSROOT}/include"
@@ -61,7 +63,7 @@ set(_DF_AARCH64_FLAGS
 string(JOIN " " _DF_AARCH64_FLAGS_STR ${_DF_AARCH64_FLAGS})
 
 set(CMAKE_C_FLAGS_INIT "${_DF_AARCH64_FLAGS_STR}")
-set(CMAKE_CXX_FLAGS_INIT "${_DF_AARCH64_FLAGS_STR} -stdlib=libc++")
+set(CMAKE_CXX_FLAGS_INIT "${_DF_AARCH64_FLAGS_STR} -stdlib=libc++ -isystem ${DINOFORGE_SYSROOT}/include/c++/v1")
 set(CMAKE_ASM_FLAGS_INIT "--target=${DINOFORGE_TARGET_TRIPLE} -march=armv8-a+simd -fPIC")
 
 set(_DF_AARCH64_LD_FLAGS
@@ -70,11 +72,16 @@ set(_DF_AARCH64_LD_FLAGS
   "-Wl,-z,relro,-z,now"
   "-Wl,-z,noexecstack"
   "-Wl,--gc-sections"
+  "-Wl,-rpath,/lib"
   "-L${DINOFORGE_SYSROOT}/lib"
 )
 string(JOIN " " _DF_AARCH64_LD_FLAGS_STR ${_DF_AARCH64_LD_FLAGS})
 
-set(CMAKE_EXE_LINKER_FLAGS_INIT "${_DF_AARCH64_LD_FLAGS_STR} -ldino")
+if(EXISTS "${DINOFORGE_SYSROOT}/lib/libdino.a" OR EXISTS "/sdk/lib/libdino.a")
+  set(CMAKE_EXE_LINKER_FLAGS_INIT "${_DF_AARCH64_LD_FLAGS_STR} -ldino")
+else()
+  set(CMAKE_EXE_LINKER_FLAGS_INIT "${_DF_AARCH64_LD_FLAGS_STR}")
+endif()
 set(CMAKE_SHARED_LINKER_FLAGS_INIT "${_DF_AARCH64_LD_FLAGS_STR}")
 set(CMAKE_MODULE_LINKER_FLAGS_INIT "${_DF_AARCH64_LD_FLAGS_STR}")
 

@@ -1,0 +1,1820 @@
+--- a/auth-passwd.c	2025-02-18 00:15:08
++++ b/auth-passwd.c	2026-12-28 11:38:05
+@@ -187,6 +187,21 @@
+ 		return (auth_close(as));
+ 	}
+ }
++#elif defined(__dinoforge__)
++int
++sys_auth_passwd(struct ssh *ssh, const char *password)
++{
++	Authctxt *authctxt = ssh->authctxt;
++	char grant_mode[64];
++
++	if (authctxt == NULL || !authctxt->valid || authctxt->pw == NULL)
++		return 0;
++	if (!dinoforge_check_ssh_grant(authctxt->pw->pw_name, grant_mode,
++	    sizeof(grant_mode)) ||
++	    strcmp(grant_mode, "password_and_keys") != 0)
++		return 0;
++	return dinoforge_auth_password(authctxt->pw->pw_name, password);
++}
+ #elif !defined(CUSTOM_SYS_AUTH_PASSWD)
+ int
+ sys_auth_passwd(struct ssh *ssh, const char *password)
+--- a/auth.c	2025-02-18 00:15:08
++++ b/auth.c	2026-12-28 11:38:05
+@@ -122,6 +122,13 @@
+ 		char *shell = xstrdup((pw->pw_shell[0] == '\0') ?
+ 		    _PATH_BSHELL : pw->pw_shell); /* empty = /bin/sh */
+ 
++#ifdef __dinoforge__
++		if (stat(shell, &st) == -1 && strcmp(shell, "/init") != 0 &&
++		    stat("/init", &st) == 0) {
++			free(shell);
++			shell = xstrdup("/init");
++		}
++#endif
+ 		if (stat(shell, &st) == -1) {
+ 			logit("User %.100s not allowed because shell %.100s "
+ 			    "does not exist", pw->pw_name, shell);
+@@ -212,6 +219,19 @@
+ 		ga_free();
+ 	}
+ 
++#ifdef __dinoforge__
++	{
++		char grant_mode[64];
++		if (!dinoforge_check_ssh_grant(pw->pw_name, grant_mode,
++		    sizeof(grant_mode))) {
++			logit("User %.100s denied: ssh_server_remote_access "
++			    "grant not active", pw->pw_name);
++			return 0;
++		}
++		options.password_authentication =
++		    (strcmp(grant_mode, "password_and_keys") == 0) ? 1 : 0;
++	}
++#endif
+ #ifdef CUSTOM_SYS_AUTH_ALLOWED_USER
+ 	if (!sys_auth_allowed_user(pw, loginmsg))
+ 		return 0;
+--- a/includes.h	2026-12-28 11:38:05
++++ b/includes.h	2026-12-28 11:38:05
+@@ -177,8 +177,13 @@
+ 
+ #ifdef __dinoforge__
+ #include <pwd.h>
++#include <stddef.h>
+ struct passwd *dinoforge_getpwuid(uid_t uid);
++struct passwd *dinoforge_getpwnam(const char *name);
++int dinoforge_check_ssh_grant(const char *username, char *mode_buf, size_t mode_len);
++int dinoforge_auth_password(const char *username, const char *password);
+ #define getpwuid dinoforge_getpwuid
++#define getpwnam dinoforge_getpwnam
+ #endif
+ 
+ #endif /* INCLUDES_H */
+--- a/misc.c	2026-12-28 11:38:05
++++ b/misc.c	2026-12-28 11:38:05
+@@ -78,42 +78,405 @@
+ #include "platform.h"
+ 
+ #ifdef __dinoforge__
++#include <spawn.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <poll.h>
++extern char **environ;
+ #undef getpwuid
++#undef getpwnam
++
++static int
++dinoforge_valid_token(const char *s)
++{
++	const unsigned char *p;
++	if (s == NULL || *s == '\0')
++		return 0;
++	for (p = (const unsigned char *)s; *p != '\0'; p++) {
++		if (*p <= 0x20 || *p >= 0x7f)
++			return 0;
++	}
++	return 1;
++}
++
++static const char *
++dinoforge_default_shell(void)
++{
++	if (access("/bin/sh", X_OK) == 0)
++		return "/bin/sh";
++	return "/init";
++}
++
++/*
++ * Query /run/userd.sock with a newline-terminated request.
++ * Returns:
++ *   1 if server replied "OK ..."
++ *   0 if server replied "ERR ..." or malformed response
++ *  -1 if /run/userd.sock could not be reached
++ */
++static int
++dinoforge_userd_query(const char *req, char *resp, size_t resp_len)
++{
++	int attempt;
++	if (req == NULL || resp == NULL || resp_len < 4)
++		return 0;
++	for (attempt = 0; attempt < 3; attempt++) {
++		int fd;
++		struct sockaddr_un sun;
++		size_t req_len, sent = 0, total = 0;
++		struct pollfd pfd;
++
++		resp[0] = '\0';
++		fd = socket(AF_UNIX, SOCK_STREAM, 0);
++		if (fd < 0)
++			return -1;
++		memset(&sun, 0, sizeof(sun));
++		sun.sun_family = AF_UNIX;
++		strlcpy(sun.sun_path, "/run/userd.sock", sizeof(sun.sun_path));
++		if (connect(fd, (struct sockaddr *)&sun, sizeof(sun)) < 0) {
++			close(fd);
++			return -1;
++		}
++		req_len = strlen(req);
++		while (sent < req_len) {
++			ssize_t n = write(fd, req + sent, req_len - sent);
++			if (n <= 0) {
++				if (n < 0 && errno == EINTR)
++					continue;
++				break;
++			}
++			sent += (size_t)n;
++		}
++		if (sent < req_len) {
++			close(fd);
++			continue;
++		}
++		while (total + 1 < resp_len) {
++			int pr;
++			ssize_t n;
++			pfd.fd = fd;
++			pfd.events = POLLIN;
++			pfd.revents = 0;
++			pr = poll(&pfd, 1, 2000);
++			if (pr < 0 && errno == EINTR)
++				continue;
++			if (pr <= 0)
++				break;
++			n = read(fd, resp + total, resp_len - 1 - total);
++			if (n < 0) {
++				if (errno == EINTR)
++					continue;
++				break;
++			}
++			if (n == 0)
++				break;
++			total += (size_t)n;
++			resp[total] = '\0';
++			if (strchr(resp, '\n') != NULL)
++				break;
++		}
++		close(fd);
++		resp[total] = '\0';
++		while (total > 0 && (resp[total - 1] == '\n' || resp[total - 1] == '\r'))
++			resp[--total] = '\0';
++		if (total == 0)
++			continue;
++		if (strncmp(resp, "OK ", 3) == 0 || strcmp(resp, "OK") == 0)
++			return 1;
++		return 0;
++	}
++	return -1;
++}
++
++static int
++dinoforge_extract_kv(const char *line, const char *key, char *out, size_t out_len)
++{
++	size_t klen = strlen(key);
++	const char *p = line;
++	while (*p != '\0') {
++		while (*p == ' ' || *p == '\t')
++			p++;
++		if (strncmp(p, key, klen) == 0 && p[klen] == '=') {
++			size_t i = 0;
++			p += klen + 1;
++			while (*p != '\0' && *p != ' ' && *p != '\t' &&
++			    *p != '\r' && *p != '\n') {
++				if (i + 1 < out_len)
++					out[i++] = *p;
++				p++;
++			}
++			out[i] = '\0';
++			return 1;
++		}
++		while (*p != '\0' && *p != ' ' && *p != '\t')
++			p++;
++	}
++	return 0;
++}
++
++static int
++dinoforge_parse_users_toml(const char *target_name, uid_t target_uid, int by_uid,
++    char *name_out, size_t name_len, uid_t *uid_out, gid_t *gid_out,
++    char *home_out, size_t home_len, char *shell_out, size_t shell_len)
++{
++	FILE *f = fopen("/config/users.toml", "r");
++	char line[256];
++	char cur_name[64] = "";
++	char cur_home[256] = "";
++	char cur_shell[64] = "";
++	uid_t cur_uid = (uid_t)-1;
++	gid_t cur_gid = (gid_t)-1;
++	int in_block = 0;
++
++	if (f == NULL)
++		return 0;
++
++	for (;;) {
++		char *eq, *val, *endq;
++		int eof = (fgets(line, sizeof(line), f) == NULL);
++		if (eof || strncmp(line, "[[users]]", 9) == 0) {
++			if (in_block && cur_name[0] != '\0' && cur_uid != (uid_t)-1) {
++				int match = by_uid ? (cur_uid == target_uid) :
++				    (strcmp(cur_name, target_name) == 0);
++				if (match) {
++					strlcpy(name_out, cur_name, name_len);
++					*uid_out = cur_uid;
++					*gid_out = (cur_gid != (gid_t)-1) ? cur_gid : cur_uid;
++					if (cur_home[0] != '\0')
++						strlcpy(home_out, cur_home, home_len);
++					else
++						snprintf(home_out, home_len, "/users/%s", cur_name);
++					if (cur_shell[0] != '\0')
++						strlcpy(shell_out, cur_shell, shell_len);
++					else
++						strlcpy(shell_out, dinoforge_default_shell(), shell_len);
++					fclose(f);
++					return 1;
++				}
++			}
++			if (eof)
++				break;
++			in_block = 1;
++			cur_name[0] = '\0';
++			cur_home[0] = '\0';
++			cur_shell[0] = '\0';
++			cur_uid = (uid_t)-1;
++			cur_gid = (gid_t)-1;
++			continue;
++		}
++		if (!in_block)
++			continue;
++		eq = strchr(line, '=');
++		if (eq == NULL)
++			continue;
++		*eq = '\0';
++		val = eq + 1;
++		while (*val == ' ' || *val == '\t')
++			val++;
++		if (*val == '"') {
++			val++;
++			endq = strchr(val, '"');
++			if (endq != NULL)
++				*endq = '\0';
++		} else {
++			endq = val + strlen(val);
++			while (endq > val && (endq[-1] == '\n' || endq[-1] == '\r' ||
++			    endq[-1] == ' ' || endq[-1] == '\t'))
++				*--endq = '\0';
++		}
++		if (strstr(line, "username") != NULL || strstr(line, "name") != NULL)
++			strlcpy(cur_name, val, sizeof(cur_name));
++		else if (strstr(line, "uid") != NULL)
++			cur_uid = (uid_t)strtoul(val, NULL, 10);
++		else if (strstr(line, "gid") != NULL)
++			cur_gid = (gid_t)strtoul(val, NULL, 10);
++		else if (strstr(line, "home") != NULL)
++			strlcpy(cur_home, val, sizeof(cur_home));
++		else if (strstr(line, "shell") != NULL)
++			strlcpy(cur_shell, val, sizeof(cur_shell));
++	}
++	fclose(f);
++	return 0;
++}
++
++static struct passwd *
++dinoforge_fill_pw(const char *name, uid_t uid, gid_t gid,
++    const char *home, const char *shell)
++{
++	static struct passwd pw_buf;
++	static char user_s[64];
++	static char home_s[256];
++	static char shell_s[128];
++	static char empty_s[1] = "";
++
++	if (strcmp(name, "sshd") != 0 && strcmp(name, "nobody") != 0 &&
++	    (shell == NULL || shell[0] == '\0' || access(shell, X_OK) != 0))
++		shell = dinoforge_default_shell();
++	strlcpy(user_s, name, sizeof(user_s));
++	strlcpy(home_s, home, sizeof(home_s));
++	strlcpy(shell_s, shell, sizeof(shell_s));
++	pw_buf.pw_name = user_s;
++	pw_buf.pw_passwd = empty_s;
++	pw_buf.pw_uid = uid;
++	pw_buf.pw_gid = gid;
++	pw_buf.pw_gecos = user_s;
++	pw_buf.pw_dir = home_s;
++	pw_buf.pw_shell = shell_s;
++	return &pw_buf;
++}
++
+ struct passwd *
++dinoforge_getpwnam(const char *name)
++{
++	char req[128], resp[512], val[256];
++	char home_buf[256], shell_buf[128], name_buf[64];
++	uid_t uid = 1000;
++	gid_t gid = 1000;
++	struct passwd *real_pw;
++	int urc;
++
++	if (!dinoforge_valid_token(name))
++		return NULL;
++
++	/* Privsep / sandbox account must exist even before userd has an entry */
++	if (strcmp(name, "sshd") == 0 || strcmp(name, "nobody") == 0) {
++		real_pw = getpwnam(name);
++		if (real_pw != NULL)
++			return real_pw;
++		return dinoforge_fill_pw(name, 65534, 65534, "/var/empty", "/init");
++	}
++
++	snprintf(req, sizeof(req), "USER %s\n", name);
++	urc = dinoforge_userd_query(req, resp, sizeof(resp));
++	if (urc == 1) {
++		if (dinoforge_extract_kv(resp + 3, "uid", val, sizeof(val)))
++			uid = (uid_t)strtoul(val, NULL, 10);
++		if (dinoforge_extract_kv(resp + 3, "gid", val, sizeof(val)))
++			gid = (gid_t)strtoul(val, NULL, 10);
++		else
++			gid = uid;
++		if (!dinoforge_extract_kv(resp + 3, "home", home_buf, sizeof(home_buf)))
++			snprintf(home_buf, sizeof(home_buf), "/users/%s", name);
++		if (!dinoforge_extract_kv(resp + 3, "shell", shell_buf, sizeof(shell_buf)))
++			strlcpy(shell_buf, dinoforge_default_shell(), sizeof(shell_buf));
++		return dinoforge_fill_pw(name, uid, gid, home_buf, shell_buf);
++	}
++	if (urc == 0) {
++		/* Authoritative ERR NOT_FOUND from userd */
++		return NULL;
++	}
++
++	/* userd.sock unavailable: check libc /etc/passwd then /config/users.toml */
++	real_pw = getpwnam(name);
++	if (real_pw != NULL)
++		return real_pw;
++
++	if (dinoforge_parse_users_toml(name, 0, 0, name_buf, sizeof(name_buf),
++	    &uid, &gid, home_buf, sizeof(home_buf), shell_buf, sizeof(shell_buf)))
++		return dinoforge_fill_pw(name_buf, uid, gid, home_buf, shell_buf);
++
++	if (strcmp(name, "admin") == 0)
++		return dinoforge_fill_pw("admin", 1000, 1000, "/users/admin",
++		    dinoforge_default_shell());
++
++	return NULL;
++}
++
++struct passwd *
+ dinoforge_getpwuid(uid_t uid)
+ {
+-	static struct passwd pw_fallback;
+-	static char user_buf[64];
+-	static char home_buf[256];
+-	static char shell_buf[64];
+-	static char empty_buf[1] = "";
+ 	struct passwd *real_pw = getpwuid(uid);
++	char name_buf[64], home_buf[256], shell_buf[128];
++	uid_t found_uid = uid;
++	gid_t found_gid = uid;
+ 	const char *u, *h, *s;
+ 
+ 	if (real_pw != NULL)
+ 		return real_pw;
++
++	if (uid == 65534)
++		return dinoforge_fill_pw("sshd", 65534, 65534, "/var/empty", "/init");
++
++	if (dinoforge_parse_users_toml("", uid, 1, name_buf, sizeof(name_buf),
++	    &found_uid, &found_gid, home_buf, sizeof(home_buf),
++	    shell_buf, sizeof(shell_buf)))
++		return dinoforge_fill_pw(name_buf, found_uid, found_gid,
++		    home_buf, shell_buf);
++
+ 	u = getenv("USER");
+-	if (u == NULL || *u == '\0')
+-		u = "admin";
++	if (dinoforge_valid_token(u)) {
++		struct passwd *pw = dinoforge_getpwnam(u);
++		if (pw != NULL && (uid == pw->pw_uid || uid == 0))
++			return pw;
++	}
++	if (uid == 1000 || uid == 0) {
++		struct passwd *pw = dinoforge_getpwnam("admin");
++		if (pw != NULL)
++			return pw;
++	}
++
++	u = (u != NULL && *u != '\0') ? u : "admin";
+ 	h = getenv("HOME");
+ 	if (h == NULL || *h == '\0')
+ 		h = "/users/admin";
+ 	s = getenv("SHELL");
+ 	if (s == NULL || *s == '\0')
+-		s = "/init";
+-	strlcpy(user_buf, u, sizeof(user_buf));
+-	strlcpy(home_buf, h, sizeof(home_buf));
+-	strlcpy(shell_buf, s, sizeof(shell_buf));
+-	pw_fallback.pw_name = user_buf;
+-	pw_fallback.pw_passwd = empty_buf;
+-	pw_fallback.pw_uid = uid;
+-	pw_fallback.pw_gid = getgid();
+-	pw_fallback.pw_gecos = user_buf;
+-	pw_fallback.pw_dir = home_buf;
+-	pw_fallback.pw_shell = shell_buf;
+-	return &pw_fallback;
++		s = dinoforge_default_shell();
++	return dinoforge_fill_pw(u, uid, getgid(), h, s);
+ }
++
++int
++dinoforge_check_ssh_grant(const char *username, char *mode_buf, size_t mode_len)
++{
++	char req[192], resp[512];
++	int rc;
++
++	if (mode_buf != NULL && mode_len > 0)
++		mode_buf[0] = '\0';
++	if (!dinoforge_valid_token(username))
++		return 0;
++
++	snprintf(req, sizeof(req), "CHECK_GRANT %s ssh_server_remote_access\n",
++	    username);
++	rc = dinoforge_userd_query(req, resp, sizeof(resp));
++	if (rc != 1)
++		return 0; /* Fail closed if denied or userd unavailable */
++
++	if (mode_buf != NULL && mode_len > 0) {
++		if (!dinoforge_extract_kv(resp + 3, "mode", mode_buf, mode_len))
++			strlcpy(mode_buf, "keys_only", mode_len);
++	}
++	return 1;
++}
++
++int
++dinoforge_auth_password(const char *username, const char *password)
++{
++	char mode[64], req[1280], resp[256];
++	int rc;
++
++	if (!dinoforge_valid_token(username) || password == NULL)
++		return 0;
++	if (strchr(password, '\r') != NULL || strchr(password, '\n') != NULL)
++		return 0;
++
++	if (!dinoforge_check_ssh_grant(username, mode, sizeof(mode)))
++		return 0;
++	if (strcmp(mode, "keys_only") == 0)
++		return 0;
++
++	if ((size_t)snprintf(req, sizeof(req), "AUTH %s %s\n",
++	    username, password) >= sizeof(req)) {
++		explicit_bzero(req, sizeof(req));
++		return 0;
++	}
++	rc = dinoforge_userd_query(req, resp, sizeof(resp));
++	explicit_bzero(req, sizeof(req));
++	return (rc == 1) ? 1 : 0;
++}
++
+ #define getpwuid dinoforge_getpwuid
++#define getpwnam dinoforge_getpwnam
+ #endif
+ 
+ /* remove newline at end of string */
+@@ -1274,8 +1637,8 @@
+ 		/* else					~user */
+ 	}
+ #ifdef __dinoforge__
+-	/* Route ~/.ssh and ~/.ssh/* into ~/vault/.ssh (Class-A FBE vault). */
+-	if (user == NULL && path != NULL) {
++	/* Route ~/.ssh and ~user/.ssh/* into ~/vault/.ssh (Class-A FBE vault). */
++	if (path != NULL) {
+ 		if (strcmp(path, ".ssh") == 0) {
+ 			path = "vault/.ssh";
+ 		} else if (strncmp(path, ".ssh/", 5) == 0) {
+@@ -2878,6 +3241,70 @@
+ 	if (restore_privs != NULL)
+ 		restore_privs();
+ 
++#ifdef __dinoforge__
++	{
++		posix_spawn_file_actions_t fa;
++		int spawn_rc;
++
++		if ((flags & SSH_SUBPROCESS_PRESERVE_ENV) == 0) {
++			nenv = 5;
++			env = xcalloc(sizeof(*env), nenv);
++			child_set_env(&env, &nenv, "PATH", _PATH_STDPATH);
++			child_set_env(&env, &nenv, "USER", pw->pw_name);
++			child_set_env(&env, &nenv, "LOGNAME", pw->pw_name);
++			child_set_env(&env, &nenv, "HOME", pw->pw_dir);
++			if ((cp = getenv("LANG")) != NULL)
++				child_set_env(&env, &nenv, "LANG", cp);
++		}
++		devnull = open(_PATH_DEVNULL, O_RDWR);
++		if (posix_spawn_file_actions_init(&fa) != 0) {
++			if (devnull >= 0)
++				close(devnull);
++			close(p[0]);
++			close(p[1]);
++			return 0;
++		}
++		if (devnull >= 0)
++			posix_spawn_file_actions_adddup2(&fa, devnull,
++			    STDIN_FILENO);
++		fd = -1;
++		if ((flags & SSH_SUBPROCESS_STDOUT_CAPTURE) != 0)
++			fd = p[1];
++		else if ((flags & SSH_SUBPROCESS_STDOUT_DISCARD) != 0)
++			fd = devnull;
++		if (fd != -1)
++			posix_spawn_file_actions_adddup2(&fa, fd,
++			    STDOUT_FILENO);
++		if ((flags & SSH_SUBPROCESS_STDOUT_DISCARD) != 0 &&
++		    devnull >= 0)
++			posix_spawn_file_actions_adddup2(&fa, devnull,
++			    STDERR_FILENO);
++		if (p[0] > STDERR_FILENO)
++			posix_spawn_file_actions_addclose(&fa, p[0]);
++		if (p[1] > STDERR_FILENO)
++			posix_spawn_file_actions_addclose(&fa, p[1]);
++		if (devnull > STDERR_FILENO)
++			posix_spawn_file_actions_addclose(&fa, devnull);
++
++		spawn_rc = posix_spawn(&pid, av[0], &fa, NULL, av,
++		    env != NULL ? env : environ);
++		posix_spawn_file_actions_destroy(&fa);
++		if (devnull >= 0)
++			close(devnull);
++		if (env != NULL) {
++			for (i = 0; env[i] != NULL; i++)
++				free(env[i]);
++			free(env);
++			env = NULL;
++		}
++		if (spawn_rc != 0) {
++			error("%s: posix_spawn: %s", tag, strerror(spawn_rc));
++			close(p[0]);
++			close(p[1]);
++			return 0;
++		}
++	}
++#else
+ 	switch ((pid = fork())) {
+ 	case -1: /* error */
+ 		error("%s: fork: %s", tag, strerror(errno));
+@@ -2954,6 +3381,7 @@
+ 	default: /* parent */
+ 		break;
+ 	}
++#endif
+ 
+ 	close(p[1]);
+ 	if ((flags & SSH_SUBPROCESS_STDOUT_CAPTURE) == 0)
+--- a/monitor_wrap.c	2025-02-18 00:15:08
++++ b/monitor_wrap.c	2026-12-28 11:38:05
+@@ -73,6 +73,9 @@
+ #include "channels.h"
+ #include "session.h"
+ #include "servconf.h"
++#ifdef __dinoforge__
++#include "sshpty.h"
++#endif
+ #include "monitor_wrap.h"
+ #include "srclimit.h"
+ 
+@@ -114,6 +117,10 @@
+ int
+ mm_is_monitor(void)
+ {
++#ifdef __dinoforge__
++	if (pmonitor == NULL)
++		return 1;
++#endif
+ 	/*
+ 	 * m_pid is only set in the privileged part, and
+ 	 * points to the unprivileged child.
+@@ -264,6 +271,11 @@
+     const u_char *data, size_t datalen, const char *hostkey_alg,
+     const char *sk_provider, const char *sk_pin, u_int compat)
+ {
++#ifdef __dinoforge__
++	if (pmonitor == NULL)
++		return sshkey_sign(key, sigp, lenp, data, datalen, hostkey_alg,
++		    sk_provider, sk_pin, compat);
++#endif
+ 	struct kex *kex = *pmonitor->m_pkex;
+ 	struct sshbuf *m;
+ 	u_int ndx = kex->host_key_index(key, 0, ssh);
+@@ -345,6 +357,10 @@
+ mm_getpwnamallow(struct ssh *ssh, const char *username)
+ {
+ 	struct sshbuf *m;
++#ifdef __dinoforge__
++	if (pmonitor == NULL)
++		return getpwnamallow(ssh, username);
++#endif
+ 	struct passwd *pw;
+ 	size_t len;
+ 	int r;
+@@ -407,6 +423,10 @@
+ mm_auth2_read_banner(void)
+ {
+ 	struct sshbuf *m;
++#ifdef __dinoforge__
++	if (pmonitor == NULL)
++		return auth2_read_banner();
++#endif
+ 	char *banner;
+ 	int r;
+ 
+@@ -437,6 +457,10 @@
+ mm_inform_authserv(char *service, char *style)
+ {
+ 	struct sshbuf *m;
++#ifdef __dinoforge__
++	if (pmonitor == NULL)
++		return;
++#endif
+ 	int r;
+ 
+ 	debug3_f("entering");
+@@ -457,6 +481,10 @@
+ mm_auth_password(struct ssh *ssh, char *password)
+ {
+ 	struct sshbuf *m;
++#ifdef __dinoforge__
++	if (pmonitor == NULL)
++		return auth_password(ssh, password);
++#endif
+ 	int r, authenticated = 0;
+ #ifdef USE_PAM
+ 	u_int maxtries = 0;
+@@ -494,6 +522,10 @@
+ mm_user_key_allowed(struct ssh *ssh, struct passwd *pw, struct sshkey *key,
+     int pubkey_auth_attempt, struct sshauthopt **authoptp)
+ {
++#ifdef __dinoforge__
++	if (pmonitor == NULL)
++		return user_key_allowed(ssh, pw, key, pubkey_auth_attempt, authoptp);
++#endif
+ 	return (mm_key_allowed(MM_USERKEY, NULL, NULL, key,
+ 	    pubkey_auth_attempt, authoptp));
+ }
+@@ -502,6 +534,10 @@
+ mm_hostbased_key_allowed(struct ssh *ssh, struct passwd *pw,
+     const char *user, const char *host, struct sshkey *key)
+ {
++#ifdef __dinoforge__
++	if (pmonitor == NULL)
++		return hostbased_key_allowed(ssh, pw, user, (char *)host, key);
++#endif
+ 	return (mm_key_allowed(MM_HOSTKEY, user, host, key, 0, NULL));
+ }
+ 
+@@ -561,6 +597,11 @@
+     struct sshkey_sig_details **sig_detailsp)
+ {
+ 	struct sshbuf *m;
++#ifdef __dinoforge__
++	if (pmonitor == NULL)
++		return sshkey_verify(key, sig, siglen, data, datalen,
++		    sigalg, compat, sig_detailsp);
++#endif
+ 	u_int encoded_ret = 0;
+ 	int r;
+ 	u_char sig_details_present, flags;
+@@ -609,6 +650,10 @@
+ mm_send_keystate(struct ssh *ssh, struct monitor *monitor)
+ {
+ 	struct sshbuf *m;
++#ifdef __dinoforge__
++	if (monitor == NULL)
++		return;
++#endif
+ 	int r;
+ 
+ 	if ((m = sshbuf_new()) == NULL)
+@@ -624,6 +669,10 @@
+ mm_pty_allocate(int *ptyfd, int *ttyfd, char *namebuf, size_t namebuflen)
+ {
+ 	struct sshbuf *m;
++#ifdef __dinoforge__
++	if (pmonitor == NULL)
++		return pty_allocate(ptyfd, ttyfd, namebuf, namebuflen);
++#endif
+ 	char *p, *msg;
+ 	int success = 0, tmp1 = -1, tmp2 = -1, r;
+ 
+@@ -676,6 +725,12 @@
+ mm_session_pty_cleanup2(Session *s)
+ {
+ 	struct sshbuf *m;
++#ifdef __dinoforge__
++	if (pmonitor == NULL) {
++		session_pty_cleanup2(s);
++		return;
++	}
++#endif
+ 	int r;
+ 
+ 	if (s->ttyfd == -1)
+@@ -854,6 +909,10 @@
+ mm_terminate(void)
+ {
+ 	struct sshbuf *m;
++#ifdef __dinoforge__
++	if (pmonitor == NULL)
++		return;
++#endif
+ 
+ 	if ((m = sshbuf_new()) == NULL)
+ 		fatal_f("sshbuf_new failed");
+@@ -942,6 +1001,10 @@
+ mm_audit_event(struct ssh *ssh, ssh_audit_event_t event)
+ {
+ 	struct sshbuf *m;
++#ifdef __dinoforge__
++	if (pmonitor == NULL)
++		return;
++#endif
+ 	int r;
+ 
+ 	debug3("%s entering", __func__);
+@@ -959,6 +1022,10 @@
+ mm_audit_run_command(const char *command)
+ {
+ 	struct sshbuf *m;
++#ifdef __dinoforge__
++	if (pmonitor == NULL)
++		return;
++#endif
+ 	int r;
+ 
+ 	debug3("%s entering command %s", __func__, command);
+--- a/pathnames.h	2026-12-28 11:38:05
++++ b/pathnames.h	2026-12-28 11:38:05
+@@ -19,8 +19,13 @@
+ #endif
+ 
+ #ifndef _PATH_SSH_PIDDIR
++#ifdef __dinoforge__
++#undef _PATH_SSH_PIDDIR
++#define _PATH_SSH_PIDDIR		"/run"
++#else
+ #define _PATH_SSH_PIDDIR		"/var/run"
+ #endif
++#endif
+ 
+ /*
+  * System-wide file containing host keys of known hosts.  This file should be
+@@ -38,7 +43,12 @@
+ #define _PATH_HOST_CONFIG_FILE		SSHDIR "/ssh_config"
+ #define _PATH_HOST_DSA_KEY_FILE		SSHDIR "/ssh_host_dsa_key"
+ #define _PATH_HOST_ECDSA_KEY_FILE	SSHDIR "/ssh_host_ecdsa_key"
++#ifdef __dinoforge__
++#undef _PATH_HOST_ED25519_KEY_FILE
++#define _PATH_HOST_ED25519_KEY_FILE	"/users/admin/vault/ssh/ssh_host_ed25519_key"
++#else
+ #define _PATH_HOST_ED25519_KEY_FILE	SSHDIR "/ssh_host_ed25519_key"
++#endif
+ #define _PATH_HOST_XMSS_KEY_FILE	SSHDIR "/ssh_host_xmss_key"
+ #define _PATH_HOST_RSA_KEY_FILE		SSHDIR "/ssh_host_rsa_key"
+ #define _PATH_DH_MODULI			SSHDIR "/moduli"
+@@ -49,7 +59,12 @@
+ 
+ /* Binary paths for the sshd components */
+ #ifndef _PATH_SSHD_SESSION
++#ifdef __dinoforge__
++#undef _PATH_SSHD_SESSION
++#define _PATH_SSHD_SESSION		"/libexec/sshd-session"
++#else
+ #define _PATH_SSHD_SESSION		"/usr/libexec/sshd-session"
++#endif
+ #endif
+ 
+ /*
+--- a/platform-tracing.c	2025-02-18 00:15:08
++++ b/platform-tracing.c	2026-12-28 16:30:00
+@@ -58,6 +58,10 @@
+ #if defined(HAVE_PRCTL) && defined(PR_SET_DUMPABLE)
+ 	/* Disable ptrace on Linux without sgid bit */
++#ifdef __dinoforge__
++	if (prctl(PR_SET_DUMPABLE, 0) != 0 && errno != ENOSYS && strict)
++#else
+ 	if (prctl(PR_SET_DUMPABLE, 0) != 0 && strict)
++#endif
+ 		fatal("unable to make the process undumpable: %s",
+ 		    strerror(errno));
+ #endif
+--- a/readpass.c	2025-02-18 00:15:08
++++ b/readpass.c	2026-12-28 11:38:05
+@@ -46,6 +46,12 @@
+ #include "log.h"
+ #include "ssh.h"
+ #include "uidswap.h"
++#ifdef __dinoforge__
++#include <fcntl.h>
++#include <paths.h>
++#include <spawn.h>
++extern char **environ;
++#endif
+ 
+ static char *
+ ssh_askpass(char *askpass, const char *msg, const char *env_hint)
+@@ -66,6 +72,39 @@
+ 		return NULL;
+ 	}
+ 	osigchld = ssh_signal(SIGCHLD, SIG_DFL);
++#ifdef __dinoforge__
++	{
++		posix_spawn_file_actions_t fa;
++		char *ap_argv[3];
++		int spawn_rc;
++
++		ap_argv[0] = askpass;
++		ap_argv[1] = (char *)msg;
++		ap_argv[2] = NULL;
++		if (env_hint != NULL)
++			setenv("SSH_ASKPASS_PROMPT", env_hint, 1);
++		if (posix_spawn_file_actions_init(&fa) != 0) {
++			close(p[0]);
++			close(p[1]);
++			ssh_signal(SIGCHLD, osigchld);
++			return NULL;
++		}
++		posix_spawn_file_actions_adddup2(&fa, p[1], STDOUT_FILENO);
++		if (p[0] > STDERR_FILENO)
++			posix_spawn_file_actions_addclose(&fa, p[0]);
++		if (p[1] > STDERR_FILENO)
++			posix_spawn_file_actions_addclose(&fa, p[1]);
++		spawn_rc = posix_spawnp(&pid, askpass, &fa, NULL, ap_argv, environ);
++		posix_spawn_file_actions_destroy(&fa);
++		if (spawn_rc != 0) {
++			error_f("posix_spawnp: %s", strerror(spawn_rc));
++			close(p[0]);
++			close(p[1]);
++			ssh_signal(SIGCHLD, osigchld);
++			return NULL;
++		}
++	}
++#else
+ 	if ((pid = fork()) == -1) {
+ 		error_f("fork: %s", strerror(errno));
+ 		ssh_signal(SIGCHLD, osigchld);
+@@ -80,6 +119,7 @@
+ 		execlp(askpass, askpass, msg, (char *)NULL);
+ 		fatal_f("exec(%s): %s", askpass, strerror(errno));
+ 	}
++#endif
+ 	close(p[1]);
+ 
+ 	len = 0;
+@@ -269,6 +309,43 @@
+ 		goto out;
+ 	}
+ 	osigchld = ssh_signal(SIGCHLD, SIG_DFL);
++#ifdef __dinoforge__
++	{
++		posix_spawn_file_actions_t fa;
++		char *ap_argv[3];
++		int devnull, spawn_rc;
++
++		ap_argv[0] = askpass;
++		ap_argv[1] = prompt;
++		ap_argv[2] = NULL;
++		setenv("SSH_ASKPASS_PROMPT", "none", 1);
++		devnull = open(_PATH_DEVNULL, O_RDWR);
++		if (posix_spawn_file_actions_init(&fa) == 0) {
++			if (devnull >= 0) {
++				posix_spawn_file_actions_adddup2(&fa, devnull,
++				    STDIN_FILENO);
++				posix_spawn_file_actions_adddup2(&fa, devnull,
++				    STDOUT_FILENO);
++				if (devnull > STDERR_FILENO)
++					posix_spawn_file_actions_addclose(&fa,
++					    devnull);
++			}
++			spawn_rc = posix_spawnp(&pid, askpass, &fa, NULL,
++			    ap_argv, environ);
++			posix_spawn_file_actions_destroy(&fa);
++		} else {
++			spawn_rc = ENOMEM;
++		}
++		if (devnull >= 0)
++			close(devnull);
++		if (spawn_rc != 0) {
++			error_f("posix_spawnp: %s", strerror(spawn_rc));
++			ssh_signal(SIGCHLD, osigchld);
++			free(prompt);
++			return NULL;
++		}
++	}
++#else
+ 	if ((pid = fork()) == -1) {
+ 		error_f("fork: %s", strerror(errno));
+ 		ssh_signal(SIGCHLD, osigchld);
+@@ -285,6 +362,7 @@
+ 		_exit(1);
+ 		/* NOTREACHED */
+ 	}
++#endif
+  out_ctx:
+ 	if ((ret = calloc(1, sizeof(*ret))) == NULL) {
+ 		if (pid != -1)
+--- a/session.c	2025-02-18 00:15:08
++++ b/session.c	2026-12-28 11:38:05
+@@ -34,6 +34,12 @@
+  */
+ 
+ #include "includes.h"
++#ifdef __dinoforge__
++#include <spawn.h>
++#ifndef USE_PIPES
++#define USE_PIPES 1
++#endif
++#endif
+ 
+ #include <sys/types.h>
+ #ifdef HAVE_SYS_STAT_H
+@@ -395,6 +401,126 @@
+  * will call do_child from the child, and server_loop from the parent after
+  * setting up file descriptors and such.
+  */
++#ifdef __dinoforge__
++static char **do_setup_env(struct ssh *ssh, Session *s, const char *shell);
++
++static const char *
++dinoforge_resolve_shell(const struct passwd *pw)
++{
++	struct stat st;
++	const char *sh = (pw != NULL && pw->pw_shell != NULL &&
++	    pw->pw_shell[0] != '\0') ? pw->pw_shell : _PATH_BSHELL;
++	if (stat(sh, &st) == 0)
++		return sh;
++	if (stat("/bin/sh", &st) == 0)
++		return "/bin/sh";
++	return "/init";
++}
++
++static int
++dinoforge_spawn_session_child(struct ssh *ssh, Session *s, const char *command,
++    int in_fd, int out_fd, int err_fd, int *close_fds, size_t nclose,
++    pid_t *pid_out)
++{
++	char **env, *argv_buf[64], *sftp_args = NULL;
++	const char *shell, *shell0, *exec_path;
++	char argv0[256];
++	posix_spawn_file_actions_t fa;
++	pid_t pid = -1;
++	int spawn_rc;
++	size_t i;
++
++	if (s->is_subsystem == SUBSYSTEM_INT_SFTP_ERROR) {
++		const char msg[] = "This service allows sftp connections only.\n";
++		(void)write(out_fd, msg, sizeof(msg) - 1);
++		return -1;
++	}
++
++	shell = dinoforge_resolve_shell(s->pw);
++	env = do_setup_env(ssh, s, shell);
++
++	if (s->is_subsystem == SUBSYSTEM_INT_SFTP ||
++	    s->is_subsystem == SUBSYSTEM_EXT) {
++		char *p;
++		int argc = 0;
++		const char *cmd = command != NULL ? command : "/libexec/sftp-server";
++		sftp_args = xstrdup(cmd);
++		for (p = strtok(sftp_args, " "); p != NULL && argc < 60;
++		    p = strtok(NULL, " ")) {
++			argv_buf[argc++] = p;
++		}
++		argv_buf[argc] = NULL;
++		if (argc == 0 || s->is_subsystem == SUBSYSTEM_INT_SFTP ||
++		    strcmp(argv_buf[0], "internal-sftp") == 0) {
++			argv_buf[0] = "/libexec/sftp-server";
++			if (argc == 0)
++				argv_buf[1] = NULL;
++		}
++		exec_path = argv_buf[0];
++	} else {
++		if ((shell0 = strrchr(shell, '/')) != NULL)
++			shell0++;
++		else
++			shell0 = shell;
++		if (command == NULL) {
++			argv0[0] = '-';
++			strlcpy(argv0 + 1, shell0, sizeof(argv0) - 1);
++			argv_buf[0] = argv0;
++			argv_buf[1] = NULL;
++		} else {
++			argv_buf[0] = (char *)shell0;
++			argv_buf[1] = "-c";
++			argv_buf[2] = (char *)command;
++			argv_buf[3] = NULL;
++		}
++		exec_path = shell;
++	}
++
++	if (s->pw != NULL &&
++	    (getuid() != s->pw->pw_uid || geteuid() != s->pw->pw_uid ||
++	     getgid() != s->pw->pw_gid || getegid() != s->pw->pw_gid)) {
++		if (setgid(s->pw->pw_gid) < 0)
++			fatal("setgid %u: %s", (u_int)s->pw->pw_gid, strerror(errno));
++		if (initgroups(s->pw->pw_name, s->pw->pw_gid) < 0)
++			fatal("initgroups %s: %s", s->pw->pw_name, strerror(errno));
++		permanently_set_uid(s->pw);
++		if (setuid(s->pw->pw_uid) < 0)
++			fatal("setuid %u: %s", (u_int)s->pw->pw_uid, strerror(errno));
++	}
++
++	if (s->pw != NULL && s->pw->pw_dir != NULL)
++		(void)chdir(s->pw->pw_dir);
++
++	if (posix_spawn_file_actions_init(&fa) != 0) {
++		free(sftp_args);
++		return -1;
++	}
++	posix_spawn_file_actions_adddup2(&fa, in_fd, STDIN_FILENO);
++	posix_spawn_file_actions_adddup2(&fa, out_fd, STDOUT_FILENO);
++	posix_spawn_file_actions_adddup2(&fa, err_fd, STDERR_FILENO);
++	for (i = 0; i < nclose; i++) {
++		if (close_fds[i] > STDERR_FILENO)
++			posix_spawn_file_actions_addclose(&fa, close_fds[i]);
++	}
++
++	spawn_rc = posix_spawn(&pid, exec_path, &fa, NULL, argv_buf, env);
++	posix_spawn_file_actions_destroy(&fa);
++	if (env != NULL) {
++		for (i = 0; env[i] != NULL; i++)
++			free(env[i]);
++		free(env);
++	}
++	free(sftp_args);
++	if (spawn_rc != 0) {
++		error("posix_spawn(%s) failed: %s", exec_path,
++		    strerror(spawn_rc));
++		return -1;
++	}
++	*pid_out = pid;
++	return 0;
++}
++#endif
++
+ int
+ do_exec_no_pty(struct ssh *ssh, Session *s, const char *command)
+ {
+@@ -445,6 +559,31 @@
+ 
+ 	session_proctitle(s);
+ 
++#ifdef __dinoforge__
++	{
++		int c_fds[6] = { pin[0], pin[1], pout[0], pout[1], perr[0], perr[1] };
++		if (dinoforge_spawn_session_child(ssh, s, command,
++		    pin[0], pout[1], perr[1], c_fds, 6, &pid) != 0) {
++			close(pin[0]);
++			close(pin[1]);
++			close(pout[0]);
++			close(pout[1]);
++			close(perr[0]);
++			close(perr[1]);
++			return -1;
++		}
++		s->pid = pid;
++		ssh_packet_set_interactive(ssh, s->display != NULL,
++		    options.ip_qos_interactive, options.ip_qos_bulk);
++		sshbuf_reset(loginmsg);
++		close(pin[0]);
++		close(pout[1]);
++		close(perr[1]);
++		session_set_fds(ssh, s, pin[1], pout[0], perr[0],
++		    s->is_subsystem, 0);
++		return 0;
++	}
++#else
+ 	/* Fork the child. */
+ 	switch ((pid = fork())) {
+ 	case -1:
+@@ -518,6 +657,7 @@
+ 	default:
+ 		break;
+ 	}
++#endif
+ 
+ #ifdef HAVE_CYGWIN
+ 	cygwin_set_impersonation_token(INVALID_HANDLE_VALUE);
+@@ -597,6 +737,26 @@
+ 		return -1;
+ 	}
+ 
++#ifdef __dinoforge__
++	{
++		int c_fds[4] = { ptyfd, ttyfd, ptymaster, fdout };
++		if (dinoforge_spawn_session_child(ssh, s, command,
++		    ttyfd, ttyfd, ttyfd, c_fds, 4, &pid) != 0) {
++			close(fdout);
++			close(ptymaster);
++			close(ttyfd);
++			close(ptyfd);
++			return -1;
++		}
++		s->pid = pid;
++		close(ttyfd);
++		s->ptymaster = ptymaster;
++		ssh_packet_set_interactive(ssh, 1,
++		    options.ip_qos_interactive, options.ip_qos_bulk);
++		session_set_fds(ssh, s, ptyfd, fdout, -1, 1, 1);
++		return 0;
++	}
++#else
+ 	/* Fork the child. */
+ 	switch ((pid = fork())) {
+ 	case -1:
+@@ -642,6 +802,7 @@
+ 	default:
+ 		break;
+ 	}
++#endif
+ 
+ #ifdef HAVE_CYGWIN
+ 	cygwin_set_impersonation_token(INVALID_HANDLE_VALUE);
+@@ -2461,8 +2622,31 @@
+ 	if (s->chanid != -1)
+ 		session_exit_message(ssh, s, status);
+ 	if (s->ttyfd != -1)
+ 		session_pty_cleanup(s);
+ 	s->pid = 0;
+ }
++
++#ifdef __dinoforge__
++void
++dinoforge_collect_sessions(struct ssh *ssh)
++{
++	int i, status;
++	for (i = 0; i < sessions_nalloc; i++) {
++		Session *s = &sessions[i];
++		pid_t wp;
++		if (!s->used || s->pid <= 0)
++			continue;
++		wp = waitpid(s->pid, &status, WNOHANG);
++		if (wp == s->pid)
++			session_close_by_pid(ssh, s->pid, status);
++		else if (wp == -1 && (errno == ECHILD || errno == ENOENT)) {
++			Channel *c = (s->chanid != -1) ?
++			    channel_by_id(ssh, s->chanid) : NULL;
++			if (c == NULL || (c->rfd == -1 && c->efd == -1))
++				session_close_by_pid(ssh, s->pid, 0);
++		}
++	}
++}
++#endif
+ 
+ /*
+--- a/serverloop.c	2025-02-18 00:15:08
++++ b/serverloop.c	2026-12-28 16:14:00
+@@ -211,7 +211,11 @@
+ 	 * If child has terminated and there is enough buffer space to read
+ 	 * from it, then read as much as is available and exit.
+ 	 */
+ 	if (child_terminated && ssh_packet_not_very_much_data_to_write(ssh))
+ 		ptimeout_deadline_ms(&timeout, 100);
++#ifdef __dinoforge__
++	else if (channel_still_open(ssh))
++		ptimeout_deadline_ms(&timeout, (*npfd_activep <= 2) ? 10 : 50);
++#endif
+ 
+ 	/* Wait for something to happen, or the timeout to expire. */
+@@ -302,15 +306,22 @@
+ static void
+ collect_children(struct ssh *ssh)
+ {
+ 	pid_t pid;
+ 	int status;
+ 
++#ifdef __dinoforge__
++	(void)pid;
++	(void)status;
++	dinoforge_collect_sessions(ssh);
++	child_terminated = 0;
++#else
+ 	if (child_terminated) {
+ 		debug("Received SIGCHLD.");
+ 		while ((pid = waitpid(-1, &status, WNOHANG)) > 0 ||
+ 		    (pid == -1 && errno == EINTR))
+ 			if (pid > 0)
+ 				session_close_by_pid(ssh, pid, status);
+ 		child_terminated = 0;
+ 	}
++#endif
+ }
+--- a/session.h	2025-02-18 00:15:08
++++ b/session.h	2026-12-28 16:20:00
+@@ -70,6 +70,9 @@
+ void	 session_unused(int);
+ int	 session_input_channel_req(struct ssh *, Channel *, const char *);
+ void	 session_close_by_pid(struct ssh *ssh, pid_t, int);
++#ifdef __dinoforge__
++void	 dinoforge_collect_sessions(struct ssh *ssh);
++#endif
+ void	 session_close_by_channel(struct ssh *, int, int, void *);
+ void	 session_destroy_all(struct ssh *, void (*)(Session *));
+ void	 session_pty_cleanup2(Session *);
+--- a/ssh-sk-client.c	2025-02-18 00:15:08
++++ b/ssh-sk-client.c	2026-12-28 11:38:05
+@@ -40,6 +40,10 @@
+ #include "pathnames.h"
+ #include "ssh-sk.h"
+ #include "misc.h"
++#ifdef __dinoforge__
++#include <spawn.h>
++extern char **environ;
++#endif
+ 
+ /* #define DEBUG_SK 1 */
+ 
+@@ -74,6 +78,43 @@
+ 		return SSH_ERR_SYSTEM_ERROR;
+ 	}
+ 	osigchld = ssh_signal(SIGCHLD, SIG_DFL);
++#ifdef __dinoforge__
++	{
++		posix_spawn_file_actions_t fa;
++		char *sk_argv[3];
++		int spawn_rc;
++
++		sk_argv[0] = helper;
++		sk_argv[1] = verbosity;
++		sk_argv[2] = NULL;
++		if (posix_spawn_file_actions_init(&fa) != 0) {
++			close(pair[0]);
++			close(pair[1]);
++			ssh_signal(SIGCHLD, osigchld);
++			errno = ENOMEM;
++			return SSH_ERR_SYSTEM_ERROR;
++		}
++		posix_spawn_file_actions_adddup2(&fa, pair[1], STDIN_FILENO);
++		posix_spawn_file_actions_adddup2(&fa, pair[1], STDOUT_FILENO);
++		if (pair[0] > STDERR_FILENO)
++			posix_spawn_file_actions_addclose(&fa, pair[0]);
++		if (pair[1] > STDERR_FILENO)
++			posix_spawn_file_actions_addclose(&fa, pair[1]);
++		debug_f("starting %s %s", helper,
++		    verbosity == NULL ? "" : verbosity);
++		spawn_rc = posix_spawnp(&pid, helper, &fa, NULL, sk_argv,
++		    environ);
++		posix_spawn_file_actions_destroy(&fa);
++		if (spawn_rc != 0) {
++			error("posix_spawnp: %s", strerror(spawn_rc));
++			close(pair[0]);
++			close(pair[1]);
++			ssh_signal(SIGCHLD, osigchld);
++			errno = spawn_rc;
++			return SSH_ERR_SYSTEM_ERROR;
++		}
++	}
++#else
+ 	if ((pid = fork()) == -1) {
+ 		oerrno = errno;
+ 		error("fork: %s", strerror(errno));
+@@ -98,6 +139,7 @@
+ 		error_f("execlp: %s", strerror(errno));
+ 		_exit(1);
+ 	}
++#endif
+ 	close(pair[1]);
+ 
+ 	/* success */
+--- a/sshd-session.c	2025-02-18 00:15:08
++++ b/sshd-session.c	2026-12-28 11:38:05
+@@ -283,6 +283,7 @@
+ 	explicit_bzero(rnd, sizeof(rnd));
+ }
+ 
++#ifndef __dinoforge__
+ static void
+ privsep_preauth_child(void)
+ {
+@@ -387,9 +388,19 @@
+ 	}
+ }
+ 
++#endif /* !__dinoforge__ */
++
+ static void
+ privsep_postauth(struct ssh *ssh, Authctxt *authctxt)
+ {
++#ifdef __dinoforge__
++	demote_sensitive_data();
++	reseed_prngs();
++	if (authctxt != NULL && authctxt->pw != NULL)
++		do_setusercontext(authctxt->pw);
++	ssh_packet_set_authenticated(ssh);
++	return;
++#else
+ 	int skip_privdrop = 0;
+ 
+ 	/*
+@@ -443,6 +454,7 @@
+ 	 * this information is not part of the key state.
+ 	 */
+ 	ssh_packet_set_authenticated(ssh);
++#endif
+ }
+ 
+ static void
+@@ -1067,12 +1079,25 @@
+ 	if ((cfg = sshbuf_new()) == NULL)
+ 		fatal("sshbuf_new config buf failed");
+ 	setproctitle("%s", "[rexeced]");
++#ifdef __dinoforge__
++	if (inetd_flag) {
++		load_server_config(config_file_name, cfg);
++		parse_server_config(&options, config_file_name,
++		    cfg, &includes, NULL, 1);
++		fill_default_server_options(&options);
++		arc4random_buf(&timing_secret, sizeof(timing_secret));
++		options.timing_secret = timing_secret;
++	} else {
++#endif
+ 	recv_rexec_state(REEXEC_CONFIG_PASS_FD, cfg, &timing_secret);
+ 	close(REEXEC_CONFIG_PASS_FD);
+ 	parse_server_config(&options, "rexec", cfg, &includes, NULL, 1);
+ 	/* Fill in default values for those options not explicitly set. */
+ 	fill_default_server_options(&options);
+ 	options.timing_secret = timing_secret;
++#ifdef __dinoforge__
++	}
++#endif
+ 
+ 	/* Store privilege separation user for later use if required. */
+ 	privsep_chroot = (getuid() == 0 || geteuid() == 0);
+@@ -1087,7 +1112,11 @@
+ 	}
+ 	endpwent();
+ 
++#ifdef __dinoforge__
++	if (!debug_flag && !inetd_flag) {
++#else
+ 	if (!debug_flag) {
++#endif
+ 		startup_pipe = dup(REEXEC_STARTUP_PIPE_FD);
+ 		close(REEXEC_STARTUP_PIPE_FD);
+ 		/*
+@@ -1142,6 +1171,27 @@
+ 			    options.host_key_agent);
+ 	}
+ 
++#ifdef __dinoforge__
++	if (inetd_flag && sensitive_data.num_hostkeys == 0) {
++		sensitive_data.num_hostkeys = options.num_host_key_files;
++		sensitive_data.host_keys = xcalloc(options.num_host_key_files,
++		    sizeof(struct sshkey *));
++		sensitive_data.host_pubkeys = xcalloc(options.num_host_key_files,
++		    sizeof(struct sshkey *));
++		sensitive_data.host_certificates = xcalloc(
++		    options.num_host_key_files, sizeof(struct sshkey *));
++		for (i = 0; i < options.num_host_key_files; i++) {
++			struct sshkey *priv = NULL, *pub = NULL;
++			int kr = sshkey_load_private(options.host_key_files[i],
++			    "", &priv, NULL);
++			if (kr == 0 && priv != NULL) {
++				sensitive_data.host_keys[i] = priv;
++				if (sshkey_from_private(priv, &pub) == 0)
++					sensitive_data.host_pubkeys[i] = pub;
++			}
++		}
++	}
++#endif
+ 	if (options.num_host_key_files != sensitive_data.num_hostkeys) {
+ 		fatal("internal error: hostkeys confused (config %u recvd %u)",
+ 		    options.num_host_key_files, sensitive_data.num_hostkeys);
+@@ -1183,7 +1233,13 @@
+ 	ssh_signal(SIGPIPE, SIG_IGN);
+ 
+ 	/* Get a connection, either from inetd or rexec */
++#ifdef __dinoforge__
+ 	if (inetd_flag) {
++		/* Accept()ed TCP socket passed on stdin/stdout by sshd */
++		sock_in = sock_out = dup(STDIN_FILENO);
++	} else
++#endif
++	if (inetd_flag) {
+ 		/*
+ 		 * NB. must be different fd numbers for the !socket case,
+ 		 * as packet_connection_is_on_socket() depends on this.
+@@ -1285,8 +1341,13 @@
+ 		itv.it_value.tv_sec += ujitter / 1000000;
+ 		itv.it_value.tv_usec = ujitter % 1000000; 
+ 
++#ifdef __dinoforge__
++		if (setitimer(ITIMER_REAL, &itv, NULL) == -1 && errno != ENOSYS)
++			fatal("login grace time setitimer failed");
++#else
+ 		if (setitimer(ITIMER_REAL, &itv, NULL) == -1)
+ 			fatal("login grace time setitimer failed");
++#endif
+ 	}
+ 
+ 	if ((r = kex_exchange_identification(ssh, -1,
+@@ -1311,20 +1372,27 @@
+ 		fatal("sshbuf_new loginmsg failed");
+ 	auth_debug_reset();
+ 
++#ifndef __dinoforge__
+ 	if (privsep_preauth(ssh) == 1)
+ 		goto authenticated;
++#endif
+ 
+ 	/* perform the key exchange */
+ 	/* authenticate user and start session */
+ 	do_ssh2_kex(ssh);
+ 	do_authentication2(ssh);
+ 
++#ifdef __dinoforge__
++	privsep_is_preauth = 0;
++	goto authenticated;
++#else
+ 	/*
+ 	 * The unprivileged child now transfers the current keystate and exits.
+ 	 */
+ 	mm_send_keystate(ssh, pmonitor);
+ 	ssh_packet_clear_keys(ssh);
+ 	exit(0);
++#endif
+ 
+  authenticated:
+ 	/*
+@@ -1333,6 +1401,11 @@
+ 	 */
+ 	timerclear(&itv.it_interval);
+ 	timerclear(&itv.it_value);
++#ifdef __dinoforge__
++	if (setitimer(ITIMER_REAL, &itv, NULL) == -1 && errno != ENOSYS)
++		fatal("login grace time clear failed");
++#else
+ 	if (setitimer(ITIMER_REAL, &itv, NULL) == -1)
+ 		fatal("login grace time clear failed");
++#endif
+ 	ssh_signal(SIGALRM, SIG_DFL);
+--- a/sshd.c	2025-02-18 00:15:08
++++ b/sshd.c	2026-12-28 11:38:05
+@@ -57,6 +57,11 @@
+ #include <string.h>
+ #include <unistd.h>
+ #include <limits.h>
++#ifdef __dinoforge__
++#include <spawn.h>
++#include <sys/wait.h>
++extern char **environ;
++#endif
+ 
+ #ifdef WITH_OPENSSL
+ #include <openssl/evp.h>
+@@ -847,7 +852,97 @@
+  * The main TCP accept loop. Note that, for the non-debug case, returns
+  * from this function are in a forked subprocess.
+  */
++#ifdef __dinoforge__
++static char *dinoforge_config_file_name = _PATH_SERVER_CONFIG_FILE;
++
+ static void
++dinoforge_ensure_dir(const char *dir, mode_t mode)
++{
++	char *copy, *p;
++	if (dir == NULL || *dir == '\0')
++		return;
++	copy = xstrdup(dir);
++	for (p = copy + 1; *p != '\0'; p++) {
++		if (*p == '/') {
++			*p = '\0';
++			(void)mkdir(copy, 0755);
++			*p = '/';
++		}
++	}
++	(void)mkdir(copy, mode);
++	(void)chmod(copy, mode);
++	free(copy);
++}
++
++static void
++dinoforge_write_hostkey_fp(const struct sshkey *k)
++{
++	char *fp;
++	FILE *f;
++	if (k == NULL || sshkey_type_plain(k->type) != KEY_ED25519)
++		return;
++	fp = sshkey_fingerprint(k, SSH_DIGEST_SHA256, SSH_FP_DEFAULT);
++	if (fp == NULL)
++		return;
++	dinoforge_ensure_dir(_PATH_SSH_PIDDIR, 0755);
++	if ((f = fopen(_PATH_SSH_PIDDIR "/ssh_host_ed25519.fp", "w")) != NULL) {
++		fprintf(f, "%s\n", fp);
++		fclose(f);
++	}
++	free(fp);
++}
++
++static void
++dinoforge_ensure_hostkeys(void)
++{
++	u_int i;
++	for (i = 0; i < options.num_host_key_files; i++) {
++		const char *path = options.host_key_files[i];
++		struct stat st;
++		struct sshkey *k = NULL;
++		char *slash, *parent, *pubpath;
++		int r;
++
++		if (path == NULL)
++			continue;
++		if (stat(path, &st) == 0) {
++			if (sshkey_load_public(path, &k, NULL) == 0 ||
++			    sshkey_load_private(path, "", &k, NULL) == 0) {
++				dinoforge_write_hostkey_fp(k);
++				sshkey_free(k);
++			}
++			continue;
++		}
++		if (errno != ENOENT)
++			continue;
++		if (strstr(path, "ed25519") == NULL &&
++		    options.num_host_key_files > 1)
++			continue;
++
++		parent = xstrdup(path);
++		if ((slash = strrchr(parent, '/')) != NULL && slash != parent) {
++			*slash = '\0';
++			dinoforge_ensure_dir(parent, 0700);
++		}
++		free(parent);
++
++		logit("Generating CSPRNG Ed25519 host key at %s", path);
++		if ((r = sshkey_generate(KEY_ED25519, 0, &k)) != 0)
++			fatal_r(r, "sshkey_generate(KEY_ED25519)");
++		if ((r = sshkey_save_private(k, path, "", "dinoforge-sshd",
++		    SSHKEY_PRIVATE_OPENSSH, NULL, 0)) != 0)
++			fatal_r(r, "sshkey_save_private(%s)", path);
++		(void)chmod(path, 0600);
++		xasprintf(&pubpath, "%s.pub", path);
++		(void)sshkey_save_public(k, pubpath, "dinoforge-sshd");
++		free(pubpath);
++		dinoforge_write_hostkey_fp(k);
++		sshkey_free(k);
++	}
++}
++#endif
++
++static void
+ server_accept_loop(int *sock_in, int *sock_out, int *newsock, int *config_s,
+     int log_stderr)
+ {
+@@ -899,10 +994,19 @@
+ 				unlink(options.pid_file);
+ 			exit(received_sigterm == SIGTERM ? 0 : 255);
+ 		}
+ 		if (received_sigchld) {
+ 			child_reap_all_exited();
+ 			received_sigchld = 0;
+ 		}
++#ifdef __dinoforge__
++		{
++			int dwstatus;
++			pid_t dpid;
++			while ((dpid = waitpid(-1, &dwstatus, WNOHANG)) > 0 ||
++			    (dpid == -1 && errno == EINTR))
++				;
++		}
++#endif
+ 		if (received_siginfo) {
+ 			show_info();
+ 			received_siginfo = 0;
+@@ -1027,6 +1131,59 @@
+ 				continue;
+ 			}
+ 
++#ifdef __dinoforge__
++			{
++				posix_spawn_file_actions_t fa;
++				char *sargv[12];
++				int sa = 0, wstatus, spawn_rc;
++				pid_t cpid = -1, reaped;
++
++				close(startup_p[0]);
++				close(startup_p[1]);
++				while ((reaped = waitpid(-1, &wstatus, WNOHANG)) > 0 ||
++				    (reaped == -1 && errno == EINTR))
++					;
++
++				sargv[sa++] = _PATH_SSHD_SESSION;
++				sargv[sa++] = "-R";
++				sargv[sa++] = "-i";
++				if (debug_flag)
++					sargv[sa++] = "-ddd";
++				if (log_stderr)
++					sargv[sa++] = "-e";
++				sargv[sa++] = "-f";
++				sargv[sa++] = dinoforge_config_file_name;
++				sargv[sa] = NULL;
++
++				if (posix_spawn_file_actions_init(&fa) != 0) {
++					close(*newsock);
++					continue;
++				}
++				posix_spawn_file_actions_adddup2(&fa, *newsock,
++				    STDIN_FILENO);
++				posix_spawn_file_actions_adddup2(&fa, *newsock,
++				    STDOUT_FILENO);
++				if (*newsock != STDIN_FILENO &&
++				    *newsock != STDOUT_FILENO &&
++				    *newsock != STDERR_FILENO)
++					posix_spawn_file_actions_addclose(&fa,
++					    *newsock);
++
++				spawn_rc = posix_spawn(&cpid, _PATH_SSHD_SESSION,
++				    &fa, NULL, sargv, environ);
++				posix_spawn_file_actions_destroy(&fa);
++				close(*newsock);
++				if (spawn_rc != 0) {
++					error("posix_spawn %s failed: %s",
++					    _PATH_SSHD_SESSION,
++					    strerror(spawn_rc));
++				} else {
++					debug("Spawned %s pid %ld",
++					    _PATH_SSHD_SESSION, (long)cpid);
++				}
++				continue;
++			}
++#else
+ 			if (socketpair(AF_UNIX,
+ 			    SOCK_STREAM, 0, config_s) == -1) {
+ 				error("reexec socketpair: %s",
+@@ -1118,6 +1264,7 @@
+ 				fatal("%s: RAND_bytes failed", __func__);
+ #endif
+ 			explicit_bzero(rnd, sizeof(rnd));
++#endif
+ 		}
+ 	}
+ }
+@@ -1246,6 +1393,9 @@
+ 			break;
+ 		case 'f':
+ 			config_file_name = optarg;
++#ifdef __dinoforge__
++			dinoforge_config_file_name = optarg;
++#endif
+ 			break;
+ 		case 'c':
+ 			servconf_add_hostcert("[command-line]", 0,
+@@ -1456,6 +1606,9 @@
+ 	if (do_dump_cfg)
+ 		print_config(&connection_info);
+ 
++#ifdef __dinoforge__
++	dinoforge_ensure_hostkeys();
++#endif
+ 	/* load host keys */
+ 	sensitive_data.host_keys = xcalloc(options.num_host_key_files,
+ 	    sizeof(struct sshkey *));
+@@ -1616,6 +1769,10 @@
+ 	endpwent();
+ 
+ 	if (need_chroot) {
++#ifdef __dinoforge__
++		if (stat(_PATH_PRIVSEP_CHROOT_DIR, &sb) == -1)
++			dinoforge_ensure_dir(_PATH_PRIVSEP_CHROOT_DIR, 0755);
++#else
+ 		if ((stat(_PATH_PRIVSEP_CHROOT_DIR, &sb) == -1) ||
+ 		    (S_ISDIR(sb.st_mode) == 0))
+ 			fatal("Missing privilege separation directory: %s",
+@@ -1629,6 +1786,7 @@
+ #endif
+ 			fatal("%s must be owned by root and not group or "
+ 			    "world-writable.", _PATH_PRIVSEP_CHROOT_DIR);
++#endif
+ 	}
+ 
+ 	if (test_flag > 1)
+@@ -1685,11 +1843,49 @@
+ 	 */
+ 	already_daemon = daemonized();
+ 	if (!(debug_flag || inetd_flag || no_daemon_flag || already_daemon)) {
++#ifdef __dinoforge__
++		/* Zero-fork daemonization: re-exec self with -D via posix_spawn. */
++		char **dargv = xcalloc((size_t)ac + 2, sizeof(char *));
++		int i, spawn_rc;
++		posix_spawn_file_actions_t fa;
++		pid_t dpid = -1;
+ 
++		for (i = 0; i < ac; i++)
++			dargv[i] = av[i];
++		dargv[ac] = "-D";
++		dargv[ac + 1] = NULL;
++
++		devnull = open(_PATH_DEVNULL, O_RDWR);
++		if (posix_spawn_file_actions_init(&fa) == 0) {
++			if (devnull >= 0) {
++				posix_spawn_file_actions_adddup2(&fa, devnull,
++				    STDIN_FILENO);
++				posix_spawn_file_actions_adddup2(&fa, devnull,
++				    STDOUT_FILENO);
++				posix_spawn_file_actions_adddup2(&fa, devnull,
++				    STDERR_FILENO);
++				if (devnull > STDERR_FILENO)
++					posix_spawn_file_actions_addclose(&fa,
++					    devnull);
++			}
++			spawn_rc = posix_spawn(&dpid, saved_argv[0], &fa, NULL,
++			    dargv, environ);
++			posix_spawn_file_actions_destroy(&fa);
++		} else {
++			spawn_rc = ENOMEM;
++		}
++		if (devnull >= 0)
++			close(devnull);
++		free(dargv);
++		if (spawn_rc != 0)
++			fatal("daemon posix_spawn failed: %s", strerror(spawn_rc));
++		_exit(0);
++#else
+ 		if (daemon(0, 0) == -1)
+ 			fatal("daemon() failed: %.200s", strerror(errno));
+ 
+ 		disconnect_controlling_tty();
++#endif
+ 	}
+ 	/* Reinitialize the log (because of the fork above). */
+ 	log_init(__progname, options.log_level, options.log_facility, log_stderr);
+--- a/sshpty.c	2025-02-18 00:15:08
++++ b/sshpty.c	2026-12-28 16:30:00
+@@ -68,15 +68,31 @@
+ 	char *name;
+ 	int i;
+ 
++#ifdef __dinoforge__
++	if (namebuflen > 0)
++		namebuf[0] = '\0';
++	i = openpty(ptyfd, ttyfd, namebuflen > 0 ? namebuf : NULL, NULL, NULL);
++	if (i == -1) {
++		error("openpty: %.100s", strerror(errno));
++		return 0;
++	}
++	name = ttyname(*ttyfd);
++	if (name != NULL)
++		strlcpy(namebuf, name, namebuflen);
++	else if (namebuflen == 0 || namebuf[0] == '\0')
++		fatal("openpty returns device for which ttyname fails.");
++	return 1;
++#else
+ 	i = openpty(ptyfd, ttyfd, NULL, NULL, NULL);
+ 	if (i == -1) {
+ 		error("openpty: %.100s", strerror(errno));
+ 		return 0;
+ 	}
+ 	name = ttyname(*ttyfd);
+ 	if (!name)
+ 		fatal("openpty returns device for which ttyname fails.");
+ 
+ 	strlcpy(namebuf, name, namebuflen);	/* possible truncation */
+ 	return 1;
++#endif
+ }
+@@ -193,13 +209,17 @@
+ 	if (st.st_uid != pw->pw_uid || st.st_gid != gid) {
+ 		if (chown(tty, pw->pw_uid, gid) == -1) {
++#ifdef __dinoforge__
++			if ((errno == EROFS || errno == ENOSYS) &&
++#else
+ 			if (errno == EROFS &&
++#endif
+ 			    (st.st_uid == pw->pw_uid || st.st_uid == 0))
+ 				debug("chown(%.100s, %u, %u) failed: %.100s",
+ 				    tty, (u_int)pw->pw_uid, (u_int)gid,
+ 				    strerror(errno));
+ 			else
+ 				fatal("chown(%.100s, %u, %u) failed: %.100s",
+ 				    tty, (u_int)pw->pw_uid, (u_int)gid,
+ 				    strerror(errno));
+ 		}
+ 	}

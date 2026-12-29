@@ -1,0 +1,31 @@
+name = "dinoforge-cpp-app"
+version = "0.1.0"
+arch = "aarch64"
+abi_version = 1
+license = "MIT"
+description = "DinoForgeOS C++23 & Loom GPU application"
+publisher_id = "org.dinoforge.dev"
+
+[permissions.fs]
+read_paths = ["/workspace"]
+write_paths = ["/tmp"]
+max_vmo_mib = 256
+
+[permissions.device]
+allow_devices = ["gpu0"]
+
+[permissions.ipc]
+requested_services = ["fs", "gpu", "window"]
+
+[[loom_shaders]]
+name = "compute"
+source = "shaders/compute.loom"
+stage = "compute"
+entry = "vec_add"
+
+[[entrypoints]]
+id = "org.dinoforge.dinoforge-cpp-app"
+name = "dinoforge-cpp-app"
+exec = "bin/dinoforge-cpp-app"
+category = "utilities"
+pin_dock = false

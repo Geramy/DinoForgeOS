@@ -1,0 +1,852 @@
+diff --git a/clang-tools-extra/clangd/tool/ClangdMain.cpp b/clang-tools-extra/clangd/tool/ClangdMain.cpp
+index f287439f1..69fcdc6f2 100644
+--- a/clang-tools-extra/clangd/tool/ClangdMain.cpp
++++ b/clang-tools-extra/clangd/tool/ClangdMain.cpp
+@@ -56,6 +56,10 @@
+ #include <unistd.h>
+ #endif
+ 
++#if defined(__dinoforge__) && (defined(__aarch64__) || defined(__x86_64__))
++#include <sys/mman.h>
++#endif
++
+ #ifdef __GLIBC__
+ #include <malloc.h>
+ #endif
+@@ -745,7 +749,74 @@ enum class ErrorResultCode : int {
+   CheckFailed = 3
+ };
+ 
++#if defined(__dinoforge__) && (defined(__aarch64__) || defined(__x86_64__))
++__attribute__((noinline)) static int
++callClangdOnAllocatedStack(int (*Fn)(void *), void *Ctx, void *NewSpTop) {
++  uintptr_t AlignedTop = reinterpret_cast<uintptr_t>(NewSpTop) & ~uintptr_t(15);
++  void *NewSp = reinterpret_cast<void *>(AlignedTop - 16);
++#if defined(__aarch64__)
++  register int (*R_fn)(void *) __asm__("x19") = Fn;
++  register uintptr_t R_x0 __asm__("x0") = reinterpret_cast<uintptr_t>(Ctx);
++  register void *R_sp __asm__("x20") = NewSp;
++  __asm__ volatile(
++      "mov x9, sp\n\t"
++      "str x9, [%[sp_slot]]\n\t"
++      "mov sp, %[sp_slot]\n\t"
++      "blr %[fn]\n\t"
++      "ldr x9, [sp]\n\t"
++      "mov sp, x9\n\t"
++      : "+r"(R_x0), [fn] "+r"(R_fn), [sp_slot] "+r"(R_sp)
++      :
++      : "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
++        "x12", "x13", "x14", "x15", "x16", "x17", "x30", "memory", "cc");
++  return static_cast<int>(static_cast<uint32_t>(R_x0));
++#elif defined(__x86_64__)
++  register int (*R_fn)(void *) __asm__("r12") = Fn;
++  register void *R_ctx __asm__("rdi") = Ctx;
++  register void *R_sp __asm__("r13") = NewSp;
++  int Rc = 1;
++  __asm__ volatile(
++      "movq %%rsp, (%[sp_slot])\n\t"
++      "movq %[sp_slot], %%rsp\n\t"
++      "call *%[fn]\n\t"
++      "movq (%%rsp), %%rsp\n\t"
++      : "=a"(Rc), "+r"(R_ctx), [fn] "+r"(R_fn), [sp_slot] "+r"(R_sp)
++      :
++      : "rcx", "rdx", "rsi", "r8", "r9", "r10", "r11", "memory", "cc");
++  return Rc;
++#endif
++}
++
++static int clangdMainImpl(int argc, char *argv[]);
++
+ int clangdMain(int argc, char *argv[]) {
++  constexpr size_t GuardBytes = 4096u;
++  constexpr size_t StackBytes = 4u * 1024u * 1024u;
++  constexpr size_t TotalBytes = GuardBytes + StackBytes;
++  void *Mem = ::mmap(nullptr, TotalBytes, PROT_READ | PROT_WRITE,
++                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++  if (Mem != MAP_FAILED) {
++    ::mprotect(Mem, GuardBytes, PROT_NONE);
++    struct Args {
++      int argc;
++      char **argv;
++    } Ctx{argc, argv};
++    auto Invoke = [](void *P) -> int {
++      auto *A = static_cast<Args *>(P);
++      return clangdMainImpl(A->argc, A->argv);
++    };
++    int Rc = callClangdOnAllocatedStack(
++        Invoke, &Ctx, static_cast<char *>(Mem) + TotalBytes);
++    ::munmap(Mem, TotalBytes);
++    return Rc;
++  }
++  return clangdMainImpl(argc, argv);
++}
++
++static int clangdMainImpl(int argc, char *argv[]) {
++#else
++int clangdMain(int argc, char *argv[]) {
++#endif
+   // Clang could run on the main thread. e.g., when the flag '-check' or '-sync'
+   // is enabled.
+   clang::noteBottomOfStack();
+diff --git a/clang/lib/Driver/Driver.cpp b/clang/lib/Driver/Driver.cpp
+index 7b421c006..517d528dc 100644
+--- a/clang/lib/Driver/Driver.cpp
++++ b/clang/lib/Driver/Driver.cpp
+@@ -5322,9 +5322,19 @@ void Driver::BuildJobs(Compilation &C) const {
+ 
+   // If we have more than one job, then disable integrated-cc1 for now. Do this
+   // also when we need to report process execution statistics.
++#if defined(__dinoforge__)
++  size_t InProcessJobs = 0;
++  for (const auto &J : C.getJobs())
++    if (J.InProcess)
++      ++InProcessJobs;
++  if (InProcessJobs > 1 || CCPrintProcessStats)
++    for (auto &J : C.getJobs())
++      J.InProcess = false;
++#else
+   if (C.getJobs().size() > 1 || CCPrintProcessStats)
+     for (auto &J : C.getJobs())
+       J.InProcess = false;
++#endif
+ 
+   if (CCPrintProcessStats) {
+     C.setPostCallback([=](const Command &Cmd, int Res) {
+diff --git a/clang/lib/Driver/ToolChains/DinoForge.cpp b/clang/lib/Driver/ToolChains/DinoForge.cpp
+index 7dbfe783c..723b94dcb 100644
+--- a/clang/lib/Driver/ToolChains/DinoForge.cpp
++++ b/clang/lib/Driver/ToolChains/DinoForge.cpp
+@@ -7,7 +7,7 @@
+ //===----------------------------------------------------------------------===//
+ 
+ #include "DinoForge.h"
+-#include "CommonArgs.h"
++#include "clang/Driver/CommonArgs.h"
+ #include "clang/Driver/Compilation.h"
+ #include "clang/Driver/Driver.h"
+ #include "clang/Driver/Options.h"
+@@ -31,6 +31,19 @@ std::string joinSysRootPath(const Driver &D, StringRef SubPath) {
+   return std::string(Path);
+ }
+ 
++std::string findDinoLibFile(const Driver &D, StringRef Name) {
++  std::string Primary = joinSysRootPath(D, "/lib/" + Name.str());
++  if (llvm::sys::fs::exists(Primary))
++    return Primary;
++  std::string SysrootSub = joinSysRootPath(D, "/sdk/sysroot/lib/" + Name.str());
++  if (llvm::sys::fs::exists(SysrootSub))
++    return SysrootSub;
++  std::string SdkLib = joinSysRootPath(D, "/sdk/lib/" + Name.str());
++  if (llvm::sys::fs::exists(SdkLib))
++    return SdkLib;
++  return Primary;
++}
++
+ const char *getLLDEmulation(const llvm::Triple &Triple) {
+   switch (Triple.getArch()) {
+   case llvm::Triple::aarch64:
+@@ -105,15 +118,25 @@ void dinoforge::Linker::ConstructJob(Compilation &C, const JobAction &JA,
+   CmdArgs.push_back("-z");
+   CmdArgs.push_back("max-page-size=4096");
+ 
+-  std::string MuslCrt1 = joinSysRootPath(D, IsPIE ? "/lib/Scrt1.o" : "/lib/crt1.o");
+-  std::string MuslCrti = joinSysRootPath(D, "/lib/crti.o");
+-  std::string MuslCrtn = joinSysRootPath(D, "/lib/crtn.o");
++  std::string MuslCrt1 = findDinoLibFile(D, IsPIE ? "Scrt1.o" : "crt1.o");
++  std::string MuslCrti = findDinoLibFile(D, "crti.o");
++  std::string MuslCrtn = findDinoLibFile(D, "crtn.o");
++  std::string CrtBegin = findDinoLibFile(D, (IsPIE || IsShared) ? "crtbeginS.o" : "crtbegin.o");
++  std::string CrtEnd = findDinoLibFile(D, (IsPIE || IsShared) ? "crtendS.o" : "crtend.o");
+   const bool HasMuslCrt = llvm::sys::fs::exists(MuslCrt1);
+ 
+   if (!IsRelocatable && !IsShared && !IsStatic && HasMuslCrt) {
+     CmdArgs.push_back("-dynamic-linker");
+     CmdArgs.push_back("/lib/ld-dino.so");
+   }
++  if (!IsRelocatable && !IsStatic) {
++    CmdArgs.push_back("-rpath");
++    CmdArgs.push_back("/lib");
++    if (D.SysRoot.empty()) {
++      CmdArgs.push_back("-rpath");
++      CmdArgs.push_back("/sdk/sysroot/lib");
++    }
++  }
+ 
+   // Apply DinoForgeOS static user linker script when targeting static legacy SDK layout.
+   if (!IsRelocatable && IsStatic && !NoStdLib && !Args.hasArg(options::OPT_T)) {
+@@ -144,6 +167,9 @@ void dinoforge::Linker::ConstructJob(Compilation &C, const JobAction &JA,
+     if (llvm::sys::fs::exists(MuslCrti)) {
+       CmdArgs.push_back(Args.MakeArgString(MuslCrti));
+     }
++    if (llvm::sys::fs::exists(CrtBegin)) {
++      CmdArgs.push_back(Args.MakeArgString(CrtBegin));
++    }
+   }
+ 
+   Args.AddAllArgs(CmdArgs, options::OPT_L);
+@@ -158,12 +184,13 @@ void dinoforge::Linker::ConstructJob(Compilation &C, const JobAction &JA,
+     CmdArgs.push_back("--start-group");
+     CmdArgs.push_back("-lc");
+     if (llvm::sys::fs::exists(joinSysRootPath(D, "/lib/libdino.a")) ||
++        llvm::sys::fs::exists(joinSysRootPath(D, "/sdk/sysroot/lib/libdino.a")) ||
+         llvm::sys::fs::exists(joinSysRootPath(D, "/sdk/lib/libdino.a"))) {
+       CmdArgs.push_back("-ldino");
+     }
+ 
+     // Link compiler-rt builtins statically (no libgcc dependency).
+-    std::string SysrootBuiltins = joinSysRootPath(D, "/lib/libclang_rt.builtins.a");
++    std::string SysrootBuiltins = findDinoLibFile(D, "libclang_rt.builtins.a");
+     if (llvm::sys::fs::exists(SysrootBuiltins)) {
+       CmdArgs.push_back(Args.MakeArgString(SysrootBuiltins));
+     } else {
+@@ -175,8 +202,13 @@ void dinoforge::Linker::ConstructJob(Compilation &C, const JobAction &JA,
+     CmdArgs.push_back("--end-group");
+   }
+ 
+-  if (!IsRelocatable && !NoStartFiles && llvm::sys::fs::exists(MuslCrtn)) {
+-    CmdArgs.push_back(Args.MakeArgString(MuslCrtn));
++  if (!IsRelocatable && !NoStartFiles) {
++    if (llvm::sys::fs::exists(CrtEnd)) {
++      CmdArgs.push_back(Args.MakeArgString(CrtEnd));
++    }
++    if (llvm::sys::fs::exists(MuslCrtn)) {
++      CmdArgs.push_back(Args.MakeArgString(MuslCrtn));
++    }
+   }
+ 
+   const char *Exec = Args.MakeArgString(TC.GetLinkerPath());
+@@ -227,15 +259,27 @@ void DinoForge::AddClangCXXStdlibIncludeArgs(const ArgList &DriverArgs,
+       DriverArgs.hasArg(options::OPT_nostdincxx))
+     return;
+ 
+-  // Always default to libc++ headers under /include/c++/v1 or /sdk/include/c++/v1.
++  // Always default to libc++ headers under /include/c++/v1,
++  // /sdk/sysroot/include/c++/v1, or /sdk/include/c++/v1.
+   if (GetCXXStdlibType(DriverArgs) == ToolChain::CST_Libcxx) {
+     addSystemInclude(DriverArgs, CC1Args,
+                      joinSysRootPath(getDriver(), "/include/c++/v1"));
++    addSystemInclude(DriverArgs, CC1Args,
++                     joinSysRootPath(getDriver(), "/sdk/sysroot/include/c++/v1"));
+     addSystemInclude(DriverArgs, CC1Args,
+                      joinSysRootPath(getDriver(), "/sdk/include/c++/v1"));
+   }
+ }
+ 
++void DinoForge::addClangTargetOptions(
++    const ArgList &DriverArgs, ArgStringList &CC1Args,
++    Action::OffloadKind DeviceOffloadKind) const {
++  Generic_ELF::addClangTargetOptions(DriverArgs, CC1Args, DeviceOffloadKind);
++  if (!DriverArgs.hasArg(options::OPT_ftlsmodel_EQ)) {
++    CC1Args.push_back("-ftls-model=initial-exec");
++  }
++}
++
+ void DinoForge::AddCXXStdlibLibArgs(const ArgList &Args,
+                                     ArgStringList &CmdArgs) const {
+   if (GetCXXStdlibType(Args) == ToolChain::CST_Libcxx) {
+diff --git a/clang/lib/Driver/ToolChains/DinoForge.h b/clang/lib/Driver/ToolChains/DinoForge.h
+index e03b09be0..f883d932a 100644
+--- a/clang/lib/Driver/ToolChains/DinoForge.h
++++ b/clang/lib/Driver/ToolChains/DinoForge.h
+@@ -55,9 +55,12 @@ public:
+   RuntimeLibType GetDefaultRuntimeLibType() const override {
+     return ToolChain::RLT_CompilerRT;
+   }
++  UnwindLibType GetDefaultUnwindLibType() const override {
++    return ToolChain::UNW_CompilerRT;
++  }
+   UnwindLibType
+   GetUnwindLibType(const llvm::opt::ArgList &Args) const override {
+-    return ToolChain::UNW_Libunwind;
++    return ToolChain::UNW_CompilerRT;
+   }
+ 
+   void
+@@ -68,6 +71,10 @@ public:
+                                llvm::opt::ArgStringList &CC1Args) const override;
+   void AddCXXStdlibLibArgs(const llvm::opt::ArgList &Args,
+                            llvm::opt::ArgStringList &CmdArgs) const override;
++  void addClangTargetOptions(
++      const llvm::opt::ArgList &DriverArgs,
++      llvm::opt::ArgStringList &CC1Args,
++      Action::OffloadKind DeviceOffloadKind) const override;
+ 
+ protected:
+   Tool *buildLinker() const override;
+diff --git a/clang/tools/driver/driver.cpp b/clang/tools/driver/driver.cpp
+index 9ed8d4ed8..c275a32d4 100644
+--- a/clang/tools/driver/driver.cpp
++++ b/clang/tools/driver/driver.cpp
+@@ -30,6 +30,9 @@
+ #include "llvm/ADT/SmallVector.h"
+ #include "llvm/ADT/StringSet.h"
+ #include "llvm/Config/llvm-config.h" // for LLVM_ON_UNIX
++#if defined(__dinoforge__)
++#include <sys/mman.h>
++#endif
+ #include "llvm/Option/ArgList.h"
+ #include "llvm/Option/OptTable.h"
+ #include "llvm/Option/Option.h"
+@@ -203,6 +206,45 @@ static void FixupDiagPrefixExeName(TextDiagnosticPrinter *DiagClient,
+   DiagClient->setPrefix(std::string(ExeBasename));
+ }
+ 
++#if defined(__dinoforge__) && (defined(__aarch64__) || defined(__x86_64__))
++__attribute__((noinline))
++static int callOnAllocatedStack(int (*Fn)(void *), void *Ctx, void *NewSpTop) {
++  uintptr_t AlignedTop = reinterpret_cast<uintptr_t>(NewSpTop) & ~uintptr_t(15);
++  void *NewSp = reinterpret_cast<void *>(AlignedTop - 16);
++#if defined(__aarch64__)
++  register int (*R_fn)(void *) __asm__("x19") = Fn;
++  register uintptr_t R_x0 __asm__("x0") = reinterpret_cast<uintptr_t>(Ctx);
++  register void *R_sp __asm__("x20") = NewSp;
++  __asm__ volatile(
++      "mov x9, sp\n\t"
++      "str x9, [%[sp_slot]]\n\t"
++      "mov sp, %[sp_slot]\n\t"
++      "blr %[fn]\n\t"
++      "ldr x9, [sp]\n\t"
++      "mov sp, x9\n\t"
++      : "+r"(R_x0), [fn] "+r"(R_fn), [sp_slot] "+r"(R_sp)
++      :
++      : "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
++        "x12", "x13", "x14", "x15", "x16", "x17", "x30", "memory", "cc");
++  return static_cast<int>(static_cast<uint32_t>(R_x0));
++#elif defined(__x86_64__)
++  register int (*R_fn)(void *) __asm__("r12") = Fn;
++  register void *R_ctx __asm__("rdi") = Ctx;
++  register void *R_sp __asm__("r13") = NewSp;
++  int Rc = 1;
++  __asm__ volatile(
++      "movq %%rsp, (%[sp_slot])\n\t"
++      "movq %[sp_slot], %%rsp\n\t"
++      "call *%[fn]\n\t"
++      "movq (%%rsp), %%rsp\n\t"
++      : "=a"(Rc), "+r"(R_ctx), [fn] "+r"(R_fn), [sp_slot] "+r"(R_sp)
++      :
++      : "rcx", "rdx", "rsi", "r8", "r9", "r10", "r11", "memory", "cc");
++  return Rc;
++#endif
++}
++#endif
++
+ static int ExecuteCC1Tool(SmallVectorImpl<const char *> &ArgV,
+                           const llvm::ToolContext &ToolContext) {
+   // If we call the cc1 tool from the clangDriver library (through
+@@ -219,13 +261,41 @@ static int ExecuteCC1Tool(SmallVectorImpl<const char *> &ArgV,
+   }
+   StringRef Tool = ArgV[1];
+   void *GetExecutablePathVP = (void *)(intptr_t)GetExecutablePath;
+-  if (Tool == "-cc1")
+-    return cc1_main(ArrayRef(ArgV).slice(1), ArgV[0], GetExecutablePathVP);
+-  if (Tool == "-cc1as")
+-    return cc1as_main(ArrayRef(ArgV).slice(2), ArgV[0], GetExecutablePathVP);
+-  if (Tool == "-cc1gen-reproducer")
+-    return cc1gen_reproducer_main(ArrayRef(ArgV).slice(2), ArgV[0],
+-                                  GetExecutablePathVP, ToolContext);
++  auto RunCC1 = [&]() -> int {
++    if (Tool == "-cc1")
++      return cc1_main(ArrayRef(ArgV).slice(1), ArgV[0], GetExecutablePathVP);
++    if (Tool == "-cc1as")
++      return cc1as_main(ArrayRef(ArgV).slice(2), ArgV[0], GetExecutablePathVP);
++    if (Tool == "-cc1gen-reproducer")
++      return cc1gen_reproducer_main(ArrayRef(ArgV).slice(2), ArgV[0],
++                                    GetExecutablePathVP, ToolContext);
++    return -1;
++  };
++  if (Tool == "-cc1" || Tool == "-cc1as" || Tool == "-cc1gen-reproducer") {
++#if defined(__dinoforge__) && (defined(__aarch64__) || defined(__x86_64__))
++    // DinoForgeOS main thread stacks are 256 KiB, while C++23 front-end
++    // parsing/template instantiation can exceed that. Run -cc1 on a 4 MiB
++    // anonymous mmap stack on the same thread (no extra scheduler threads).
++    constexpr size_t GuardBytes = 4096u;
++    constexpr size_t StackBytes = 4u * 1024u * 1024u;
++    constexpr size_t TotalBytes = GuardBytes + StackBytes;
++    void *Mem = ::mmap(nullptr, TotalBytes, PROT_READ | PROT_WRITE,
++                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    if (Mem != MAP_FAILED) {
++      ::mprotect(Mem, GuardBytes, PROT_NONE);
++      auto Invoke = [](void *P) -> int {
++        noteBottomOfStack(true);
++        return (*static_cast<decltype(RunCC1) *>(P))();
++      };
++      int Rc = callOnAllocatedStack(
++          Invoke, &RunCC1, static_cast<char *>(Mem) + TotalBytes);
++      noteBottomOfStack(true);
++      ::munmap(Mem, TotalBytes);
++      return Rc;
++    }
++#endif
++    return RunCC1();
++  }
+   // Reject unknown tools.
+   llvm::errs()
+       << "error: unknown integrated tool '" << Tool << "'. "
+diff --git a/llvm/lib/Support/FileOutputBuffer.cpp b/llvm/lib/Support/FileOutputBuffer.cpp
+index c8b035986..29d3f1609 100644
+--- a/llvm/lib/Support/FileOutputBuffer.cpp
++++ b/llvm/lib/Support/FileOutputBuffer.cpp
+@@ -27,6 +27,7 @@ using namespace llvm;
+ using namespace llvm::sys;
+ 
+ namespace {
++#if !defined(__dinoforge__)
+ // A FileOutputBuffer which creates a temporary file in the same directory
+ // as the final output file. The final output file is atomically replaced
+ // with the temporary file on commit().
+@@ -73,6 +74,7 @@ private:
+ 
+ // A FileOutputBuffer which keeps data in memory and writes to the final
+ // output file on commit(). This is used only when we cannot use OnDiskBuffer.
++#endif // !__dinoforge__
+ class InMemoryBuffer : public FileOutputBuffer {
+ public:
+   InMemoryBuffer(StringRef Path, MemoryBlock Buf, std::size_t BufSize,
+@@ -124,6 +126,7 @@ createInMemoryBuffer(StringRef Path, size_t Size, unsigned Mode) {
+   return std::make_unique<InMemoryBuffer>(Path, MB, Size, Mode);
+ }
+ 
++#if !defined(__dinoforge__)
+ static Expected<std::unique_ptr<FileOutputBuffer>>
+ createOnDiskBuffer(StringRef Path, size_t Size, unsigned Mode) {
+   Expected<fs::TempFile> FileOrErr =
+@@ -153,6 +156,7 @@ createOnDiskBuffer(StringRef Path, size_t Size, unsigned Mode) {
+   return std::make_unique<OnDiskBuffer>(Path, std::move(File),
+                                          std::move(MappedFile));
+ }
++#endif // !__dinoforge__
+ 
+ // Create an instance of FileOutputBuffer.
+ Expected<std::unique_ptr<FileOutputBuffer>>
+@@ -186,10 +190,16 @@ FileOutputBuffer::create(StringRef Path, size_t Size, unsigned Flags) {
+   case fs::file_type::regular_file:
+   case fs::file_type::file_not_found:
+   case fs::file_type::status_error:
++#if defined(__dinoforge__)
++    // DinoForgeOS lacks writable shared file-backed mmap writeback; buffer in
++    // anonymous memory and flush via write(2) in InMemoryBuffer::commit().
++    return createInMemoryBuffer(Path, Size, Mode);
++#else
+     if (Flags & F_mmap)
+       return createInMemoryBuffer(Path, Size, Mode);
+     else
+       return createOnDiskBuffer(Path, Size, Mode);
++#endif
+   default:
+     return createInMemoryBuffer(Path, Size, Mode);
+   }
+diff --git a/llvm/lib/Support/MemoryBuffer.cpp b/llvm/lib/Support/MemoryBuffer.cpp
+index 1c4645ad8..77918044c 100644
+--- a/llvm/lib/Support/MemoryBuffer.cpp
++++ b/llvm/lib/Support/MemoryBuffer.cpp
+@@ -359,8 +359,9 @@ static bool shouldUseMmap(sys::fs::file_t FD,
+                           bool RequiresNullTerminator,
+                           int PageSize,
+                           bool IsVolatile) {
+-#if defined(__MVS__)
++#if defined(__MVS__) || defined(__dinoforge__)
+   // zOS Enhanced ASCII auto convert does not support mmap.
++  // DinoForgeOS uses preallocated/read MemoryBuffers for large compiler headers/sources.
+   return false;
+ #endif
+ 
+diff --git a/llvm/lib/Support/Parallel.cpp b/llvm/lib/Support/Parallel.cpp
+index 2ba02b73d..f60f3ca42 100644
+--- a/llvm/lib/Support/Parallel.cpp
++++ b/llvm/lib/Support/Parallel.cpp
+@@ -16,7 +16,11 @@
+ #include <thread>
+ #include <vector>
+ 
++#if defined(__dinoforge__)
++llvm::ThreadPoolStrategy llvm::parallel::strategy = llvm::hardware_concurrency(1);
++#else
+ llvm::ThreadPoolStrategy llvm::parallel::strategy;
++#endif
+ 
+ namespace llvm {
+ namespace parallel {
+diff --git a/llvm/lib/Support/Unix/Memory.inc b/llvm/lib/Support/Unix/Memory.inc
+index c077fb3b7..499dc6d4c 100644
+--- a/llvm/lib/Support/Unix/Memory.inc
++++ b/llvm/lib/Support/Unix/Memory.inc
+@@ -23,8 +23,7 @@
+ #endif
+ 
+ #if defined(__dinoforge__)
+-#include <dinoforge/abi.h>
+-#include <dinoforge/mman.h>
++// Uses POSIX <sys/mman.h> backed by DinoForgeOS VMO syscalls in musl.
+ #endif
+ 
+ #ifdef __APPLE__
+@@ -83,37 +82,11 @@ MemoryBlock Memory::allocateMappedMemory(size_t NumBytes,
+     return MemoryBlock();
+ 
+ #if defined(__dinoforge__)
+-  // DinoForgeOS VMO + strict W^X memory allocator (backed by VmoCreate/VmoMapFile & df_mmap).
+-  static const size_t PageSize = Process::getPageSizeEstimate();
+-  const size_t NumPages = (NumBytes + PageSize - 1) / PageSize;
+-  const size_t AllocBytes = NumPages * PageSize;
+-
++  // DinoForgeOS enforces strict W^X at the kernel/VMM boundary.
+   if ((PFlags & MF_WRITE) && (PFlags & MF_EXEC)) {
+     EC = std::error_code(EPERM, std::generic_category());
+     return MemoryBlock();
+   }
+-
+-  int Prot = PROT_NONE;
+-  if (PFlags & MF_READ)
+-    Prot |= PROT_READ;
+-  if (PFlags & MF_WRITE)
+-    Prot |= PROT_WRITE;
+-  if (PFlags & MF_EXEC)
+-    Prot |= PROT_EXEC;
+-
+-  void *Addr = df_mmap(NearBlock ? NearBlock->base() : nullptr, AllocBytes, Prot,
+-                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+-  if (Addr == MAP_FAILED) {
+-    EC = std::error_code(ENOMEM, std::generic_category());
+-    return MemoryBlock();
+-  }
+-
+-  MemoryBlock Result;
+-  Result.Address = Addr;
+-  Result.AllocatedSize = AllocBytes;
+-  Result.Flags = PFlags;
+-  EC = std::error_code();
+-  return Result;
+ #endif // defined(__dinoforge__)
+ 
+   // On platforms that have it, we can use MAP_ANON to get a memory-mapped
+@@ -191,14 +164,6 @@ std::error_code Memory::releaseMappedMemory(MemoryBlock &M) {
+   if (M.Address == nullptr || M.AllocatedSize == 0)
+     return std::error_code();
+ 
+-#if defined(__dinoforge__)
+-  if (df_munmap(M.Address, M.AllocatedSize) != 0)
+-    return std::error_code(EINVAL, std::generic_category());
+-  M.Address = nullptr;
+-  M.AllocatedSize = 0;
+-  return std::error_code();
+-#endif // defined(__dinoforge__)
+-
+   if (0 != ::munmap(M.Address, M.AllocatedSize))
+     return errnoAsErrorCode();
+ 
+@@ -220,17 +185,6 @@ std::error_code Memory::protectMappedMemory(const MemoryBlock &M,
+ #if defined(__dinoforge__)
+   if ((Flags & MF_WRITE) && (Flags & MF_EXEC))
+     return std::error_code(EPERM, std::generic_category());
+-  int DfProtect = getPosixProtectionFlags(Flags);
+-  uintptr_t DfStart =
+-      alignAddr((const uint8_t *)M.Address - PageSize.value() + 1, PageSize);
+-  uintptr_t DfEnd =
+-      alignAddr((const uint8_t *)M.Address + M.AllocatedSize, PageSize);
+-  if (df_mprotect(reinterpret_cast<void *>(DfStart), DfEnd - DfStart,
+-                  DfProtect) != 0)
+-    return std::error_code(EACCES, std::generic_category());
+-  if (Flags & MF_EXEC)
+-    Memory::InvalidateInstructionCache(M.Address, M.AllocatedSize);
+-  return std::error_code();
+ #endif // defined(__dinoforge__)
+ 
+   int Protect = getPosixProtectionFlags(Flags);
+diff --git a/llvm/lib/Support/Unix/Path.inc b/llvm/lib/Support/Unix/Path.inc
+index 277247e3c..3888f47e4 100644
+--- a/llvm/lib/Support/Unix/Path.inc
++++ b/llvm/lib/Support/Unix/Path.inc
+@@ -127,7 +127,7 @@ const file_t kInvalidFile = -1;
+     defined(__CYGWIN__) || defined(__DragonFly__) || defined(_AIX) ||          \
+     defined(__GNU__) ||                                                        \
+     (defined(__sun__) && defined(__svr4__) || defined(__HAIKU__)) ||           \
+-    defined(__managarm__)
++    defined(__managarm__) || defined(__dinoforge__)
+ static int test_dir(char ret[PATH_MAX], const char *dir, const char *bin) {
+   struct stat sb;
+   char fullpath[PATH_MAX];
+@@ -158,8 +158,12 @@ static char *getprogpath(char ret[PATH_MAX], const char *bin) {
+ 
+   /* Second approach: relative path. */
+   if (strchr(bin, '/')) {
++#if defined(__dinoforge__)
++    char cwd[256];
++#else
+     char cwd[PATH_MAX];
+-    if (!getcwd(cwd, PATH_MAX))
++#endif
++    if (!getcwd(cwd, sizeof(cwd)))
+       return nullptr;
+     if (test_dir(ret, cwd, bin) == 0)
+       return ret;
+@@ -282,11 +286,18 @@ std::string getMainExecutable(const char *argv0, void *MainAddr) {
+   // Fall back to the classical detection.
+   if (getprogpath(exe_path, argv0))
+     return exe_path;
+-#elif defined(__OpenBSD__) || defined(__HAIKU__)
++#elif defined(__OpenBSD__) || defined(__HAIKU__) || defined(__dinoforge__)
+   char exe_path[PATH_MAX];
+-  // argv[0] only
++  // argv[0] / AT_EXECFN fallback
+   if (getprogpath(exe_path, argv0) != NULL)
+     return exe_path;
++#if defined(__dinoforge__)
++  if (argv0 && argv0[0] != '/') {
++    char bin_path[PATH_MAX];
++    if (test_dir(bin_path, "/bin", argv0) == 0)
++      return bin_path;
++  }
++#endif
+ #elif defined(__sun__) && defined(__svr4__)
+   char exe_path[PATH_MAX];
+   const char *aPath = "/proc/self/execname";
+@@ -378,10 +389,18 @@ std::error_code current_path(SmallVectorImpl<char> &result) {
+     return std::error_code();
+   }
+ 
++#if defined(__dinoforge__)
++  result.resize_for_overwrite(256);
++
++  while (true) {
++    size_t sz = result.size() > 256 ? 256 : result.size();
++    if (::getcwd(result.data(), sz) == nullptr) {
++#else
+   result.resize_for_overwrite(PATH_MAX);
+ 
+   while (true) {
+     if (::getcwd(result.data(), result.size()) == nullptr) {
++#endif
+       // See if there was a real error.
+       if (errno != ENOMEM) {
+         result.clear();
+@@ -760,6 +779,26 @@ std::error_code status(const Twine &Path, file_status &Result, bool Follow) {
+ 
+   struct stat Status;
+   int StatRet = (Follow ? ::stat : ::lstat)(P.begin(), &Status);
++#if defined(__dinoforge__)
++  if (StatRet == 0 && (S_ISDIR(Status.st_mode) || Status.st_ino <= 1)) {
++    SmallString<128> NormPath;
++    if (!sys::path::is_absolute(P)) {
++      char CwdBuf[256];
++      if (::getcwd(CwdBuf, sizeof(CwdBuf)) != nullptr)
++        NormPath = CwdBuf;
++    }
++    sys::path::append(NormPath, P);
++    sys::path::remove_dots(NormPath, /*remove_dot_dot=*/true);
++    uint64_t H = 14695981039346656037ULL;
++    for (unsigned char C : NormPath) {
++      H ^= C;
++      H *= 1099511628211ULL;
++    }
++    if (H <= 1)
++      H += 2;
++    Status.st_ino = static_cast<ino_t>(H);
++  }
++#endif
+   return fillStatus(StatRet, Status, Result);
+ }
+ 
+diff --git a/llvm/lib/Support/Unix/Program.inc b/llvm/lib/Support/Unix/Program.inc
+index dd5bc8ada..e5a7bee42 100644
+--- a/llvm/lib/Support/Unix/Program.inc
++++ b/llvm/lib/Support/Unix/Program.inc
+@@ -39,8 +39,6 @@
+ #include <spawn.h>
+ #endif
+ #if defined(__dinoforge__)
+-#include <dinoforge/abi.h>
+-#include <dinoforge/spawn.h>
+ #include <fcntl.h>
+ #include <spawn.h>
+ 
+@@ -94,6 +92,7 @@ ErrorOr<std::string> sys::findProgramByName(StringRef Name,
+   return errc::no_such_file_or_directory;
+ }
+ 
++#if !defined(__dinoforge__)
+ static bool RedirectIO(std::optional<StringRef> Path, int FD, std::string *ErrMsg) {
+   if (!Path) // Noop
+     return false;
+@@ -121,6 +120,7 @@ static bool RedirectIO(std::optional<StringRef> Path, int FD, std::string *ErrMs
+   close(InFD); // Close the original FD
+   return false;
+ }
++#endif
+ 
+ #ifdef HAVE_POSIX_SPAWN
+ static bool RedirectIO_PS(const std::string *Path, int FD, std::string *ErrMsg,
+@@ -143,6 +143,7 @@ static bool RedirectIO_PS(const std::string *Path, int FD, std::string *ErrMsg,
+ 
+ static void TimeOutHandler(int Sig) {}
+ 
++#if !defined(__dinoforge__)
+ static void SetMemoryLimits(unsigned size) {
+   struct rlimit r;
+   __typeof__(r.rlim_cur) limit = (__typeof__(r.rlim_cur))(size)*1048576;
+@@ -158,6 +159,7 @@ static void SetMemoryLimits(unsigned size) {
+   setrlimit(RLIMIT_RSS, &r);
+ #endif
+ }
++#endif
+ 
+ static std::vector<const char *>
+ toNullTerminatedCStringArray(ArrayRef<StringRef> Strings, StringSaver &Saver) {
+@@ -265,43 +267,38 @@ static bool Execute(ProcessInfo &PI, StringRef Program,
+ 
+ #if defined(__dinoforge__)
+   // DinoForgeOS is strictly non-forking: never call fork()/vfork().
+-  // Spawn subprocesses (e.g., clang -cc1, ld.lld) directly via TaskSpawnEx / posix_spawn.
++  // Spawn subprocesses directly via POSIX posix_spawn (backed by DF_SYS_TASK_SPAWN_EX).
+   posix_spawn_file_actions_t FileActions;
+   if (int Err = posix_spawn_file_actions_init(&FileActions)) {
+     MakeErrMsg(ErrMsg, "posix_spawn_file_actions_init failed", Err);
+     return false;
+   }
++  std::string RedirectsStorage[3];
+   for (unsigned I = 0; I < Redirects.size() && I < 3; ++I) {
+     if (!Redirects[I])
+       continue;
+     int OpenFlags = (I == 0) ? O_RDONLY : (O_WRONLY | O_CREAT | O_TRUNC);
+-    const char *TargetPath =
+-        Redirects[I]->empty() ? "/dev/null" : Redirects[I]->data();
++    RedirectsStorage[I] = Redirects[I]->empty() ? "/dev/null" : std::string(*Redirects[I]);
+     if (int Err = posix_spawn_file_actions_addopen(
+-            &FileActions, static_cast<int>(I), TargetPath, OpenFlags, 0666)) {
++            &FileActions, static_cast<int>(I), RedirectsStorage[I].c_str(),
++            OpenFlags, 0666)) {
+       posix_spawn_file_actions_destroy(&FileActions);
+       MakeErrMsg(ErrMsg, "posix_spawn_file_actions_addopen failed", Err);
+       return false;
+     }
+   }
+ 
+-  df_task_spawn_ex_t SpawnReq{};
+-  SpawnReq.exec_path = Program.data();
+-  SpawnReq.argv = const_cast<const char *const *>(ArgvVector.data());
+-  SpawnReq.envp = Envp ? const_cast<const char *const *>(Envp) : nullptr;
+-  SpawnReq.file_actions = &FileActions;
+-  SpawnReq.flags = DF_SPAWN_INHERIT_CAPS;
++  std::string ProgStr = std::string(Program);
++  if (!Envp)
++    Envp = const_cast<const char **>(environ);
+ 
+   pid_t SpawnedPid = -1;
+-  int SpawnErr = df_task_spawn_ex(&SpawnedPid, &SpawnReq);
+-  if (SpawnErr == ENOSYS) {
+-    SpawnErr = posix_spawn(&SpawnedPid, Program.data(), &FileActions, nullptr,
+-                           const_cast<char *const *>(ArgvVector.data()),
+-                           Envp ? const_cast<char *const *>(Envp) : environ);
+-  }
++  int SpawnErr = posix_spawn(&SpawnedPid, ProgStr.c_str(), &FileActions,
++                             nullptr, const_cast<char **>(Argv),
++                             const_cast<char **>(Envp));
+   posix_spawn_file_actions_destroy(&FileActions);
+   if (SpawnErr != 0) {
+-    MakeErrMsg(ErrMsg, "TaskSpawnEx/posix_spawn failed", SpawnErr);
++    MakeErrMsg(ErrMsg, "posix_spawn failed", SpawnErr);
+     return false;
+   }
+ 
+@@ -464,47 +461,6 @@ ProcessInfo llvm::sys::Wait(const ProcessInfo &PI,
+   ProcessInfo WaitResult = PI;
+   WaitResult.ReturnCode = 0;
+ 
+-#if defined(__dinoforge__)
+-  // Reap child process via DinoForgeOS TaskWait syscall (non-blocking or timed).
+-  int RawStatus = 0;
+-  uint64_t TimeoutNs = 0;
+-  uint32_t WaitFlags = 0;
+-  if (!SecondsToWait) {
+-    WaitFlags = DF_WAIT_BLOCKING;
+-  } else if (*SecondsToWait == 0) {
+-    WaitFlags = DF_WAIT_NONBLOCKING;
+-  } else {
+-    WaitFlags = DF_WAIT_TIMEOUT;
+-    TimeoutNs = static_cast<uint64_t>(*SecondsToWait) * 1000000000ULL;
+-  }
+-
+-  df_task_wait_stats_t Stats{};
+-  int WaitRc = df_task_wait(PI.Pid, &RawStatus, WaitFlags, TimeoutNs, &Stats);
+-  if (WaitRc == ETIMEDOUT) {
+-    WaitResult.ReturnCode = -2;
+-    if (ErrMsg)
+-      *ErrMsg = "Child timed out";
+-    return WaitResult;
+-  }
+-  if (WaitRc == EAGAIN && SecondsToWait && *SecondsToWait == 0) {
+-    WaitResult.Pid = 0;
+-    WaitResult.Process = 0;
+-    return WaitResult;
+-  }
+-  if (WaitRc != 0) {
+-    MakeErrMsg(ErrMsg, "TaskWait failed", WaitRc);
+-    WaitResult.ReturnCode = -1;
+-    return WaitResult;
+-  }
+-
+-  if (ProcStat) {
+-    ProcStat->TotalTime = std::chrono::nanoseconds(Stats.total_ns);
+-    ProcStat->UserTime = std::chrono::nanoseconds(Stats.user_ns);
+-    ProcStat->PeakMemory = Stats.peak_rss_kib;
+-  }
+-  WaitResult.ReturnCode = RawStatus;
+-  return WaitResult;
+-#endif // defined(__dinoforge__)
+ #ifndef __Fuchsia__
+   rusage Info;
+   if (ProcStat)
+diff --git a/llvm/lib/Support/Unix/Threading.inc b/llvm/lib/Support/Unix/Threading.inc
+index 7854d6d22..953de7a73 100644
+--- a/llvm/lib/Support/Unix/Threading.inc
++++ b/llvm/lib/Support/Unix/Threading.inc
+@@ -88,12 +88,23 @@ llvm_execute_on_thread_impl(void *(*ThreadFunc)(void *), void *Arg,
+     }
+   });
+ 
+-  // Set the requested stack size, if given.
++  // Set the requested stack size, if given (enforce >= 4 MiB on DinoForgeOS).
++#if defined(__dinoforge__)
++  constexpr unsigned MinDinoStack = 4u * 1024u * 1024u;
++  unsigned ReqStack =
++      (StackSizeInBytes && *StackSizeInBytes > MinDinoStack)
++          ? *StackSizeInBytes
++          : MinDinoStack;
++  if ((errnum = ::pthread_attr_setstacksize(&Attr, ReqStack)) != 0) {
++    ReportErrnumFatal("pthread_attr_setstacksize failed", errnum);
++  }
++#else
+   if (StackSizeInBytes) {
+     if ((errnum = ::pthread_attr_setstacksize(&Attr, *StackSizeInBytes)) != 0) {
+       ReportErrnumFatal("pthread_attr_setstacksize failed", errnum);
+     }
+   }
++#endif
+ 
+   // Construct and execute the thread.
+   pthread_t Thread;
+diff --git a/llvm/lib/Support/raw_ostream.cpp b/llvm/lib/Support/raw_ostream.cpp
+index 07b998965..a887b4f5b 100644
+--- a/llvm/lib/Support/raw_ostream.cpp
++++ b/llvm/lib/Support/raw_ostream.cpp
+@@ -844,6 +844,21 @@ size_t raw_fd_ostream::preferred_buffer_size() const {
+   // The buffer size on z/OS is defined with macro BUFSIZ, which can be
+   // retrieved by invoking function raw_ostream::preferred_buffer_size().
+   return raw_ostream::preferred_buffer_size();
++#elif defined(__dinoforge__)
++  assert(FD >= 0 && "File not yet open!");
++  struct stat statbuf;
++  if (::fstat(FD, &statbuf) == 0) {
++    if (S_ISCHR(statbuf.st_mode) && is_displayed())
++      return 0;
++    if (S_ISFIFO(statbuf.st_mode) || S_ISSOCK(statbuf.st_mode))
++      return statbuf.st_blksize ? static_cast<size_t>(statbuf.st_blksize) : 4096;
++    return 65536;
++  }
++  // Avoid dropping to unbuffered 1-byte write() syscalls if fstat fails on a
++  // newly created DinoFS file descriptor; only keep displayed ttys unbuffered.
++  if (FD <= STDERR_FILENO && is_displayed())
++    return 0;
++  return 65536;
+ #else
+   assert(FD >= 0 && "File not yet open!");
+   struct stat statbuf;

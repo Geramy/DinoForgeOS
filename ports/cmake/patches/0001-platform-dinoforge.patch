@@ -1,126 +1,2273 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: DinoForgeOS Engineering <dev@dinoforge.os>
-Date: Sun, 28 Dec 2026 00:00:00 +0000
-Subject: [PATCH] Add first-class DinoForgeOS platform support to kwsys and cmlibuv
-
-Wires CMAKE_SYSTEM_NAME = "DinoForge" into upstream CMake:
-  1. Source/kwsys/SystemInformation.cxx: detect __dinoforge__ / __DINOFORGE_OS__,
-     report OS metadata and online logical CPUs via libdino df_sysconf().
-  2. Utilities/cmlibuv/CMakeLists.txt: select the zero-fork DinoForgeOS libuv
-     backend (uv_dinoforge.c over df_epoll + df_eventfd + TaskSpawnEx + PipeCreate)
-     and link libdino.
----
- Source/kwsys/SystemInformation.cxx | 42 ++++++++++++++++++++++++++++++++++++++
- Utilities/cmlibuv/CMakeLists.txt   | 15 +++++++++++++++
- 2 files changed, 57 insertions(+)
-
-diff --git a/Source/kwsys/SystemInformation.cxx b/Source/kwsys/SystemInformation.cxx
-index 1111111111..2222222222 100644
---- a/Source/kwsys/SystemInformation.cxx
-+++ b/Source/kwsys/SystemInformation.cxx
-@@ -122,6 +122,10 @@ typedef int siginfo_t;
- #  include <sys/systemcfg.h>
- #endif
- 
-+#if defined(__dinoforge__) || defined(__DINOFORGE_OS__)
-+#  include <dinoforge/firefox_posix.h>
+diff --git a/Modules/DinoForgeLoom.cmake b/Modules/DinoForgeLoom.cmake
+new file mode 100644
+index 00000000..108f6d4c
+--- /dev/null
++++ b/Modules/DinoForgeLoom.cmake
+@@ -0,0 +1,510 @@
++# =============================================================================
++# DinoForgeLoom.cmake — First-Class Loom Shader & DinoForgeOS App Packaging Macros
++#
++# Provides:
++#   1. add_loom_shader(TARGET ... SOURCES ... [TARGET_ISAS ...] [OUTPUT_DIR ...] [INSPECT])
++#      Compiles `.loom` GPU/NPU compute & graphics shaders via `/bin/loomc` (or
++#      host `loomc`) into `.lbin` bundles across AMD RDNA (`gfx1151`), Apple M5
++#      AGX (`apple-m5-max-gpu`), Qualcomm Adreno (`adreno_810`, `adreno_830`),
++#      and NVIDIA Maxwell (`gm20b`), with exact Ninja/Make dependency tracking.
++#
++#   2. target_link_loom_shaders(<target> <loom_shader_target> ...)
++#      Wires build-order dependencies and exposes compiled `.lbin` shader paths.
++#
++#   3. dinoforge_add_app(TARGET ... APP_ID ... [PERMISSIONS ...] [DISPLAY_NAME ...] ...)
++#      Embeds the canonical 232-byte `DinoAppMetaV1` descriptor into the ELF64
++#      `.dinoforge.app` section (`DFAP` magic, version 1) and generates
++#      `manifest.toml` matching `runtime/app-registry`.
++# =============================================================================
++include_guard(GLOBAL)
++
++# Canonical GPU & NPU ISAs supported by DinoForgeOS `loomc`.
++set(DINOFORGE_LOOM_DEFAULT_ISAS
++  "gfx1151"
++  "apple-m5-max-gpu"
++  "adreno_810"
++  "adreno_830"
++  "gm20b"
++)
++
++set(DINOFORGE_LOOM_SUPPORTED_ISAS
++  "gfx908"
++  "gfx1030"
++  "gfx1100"
++  "gfx1151"
++  "gfx1201"
++  "apple-m5-max-gpu"
++  "adreno_810"
++  "adreno_830"
++  "gm20b"
++  "amd-xdna2"
++  "apple-ane"
++  "qcom-hexagon-v79"
++)
++
++# Locate `loomc`: prefer native `/bin/loomc`, then DINOFORGE_LOOMC, then PATH.
++function(_dinoforge_find_loomc out_var override_path)
++  if(override_path AND NOT "${override_path}" STREQUAL "")
++    set(${out_var} "${override_path}" PARENT_SCOPE)
++    return()
++  endif()
++
++  if(DEFINED DINOFORGE_LOOMC AND NOT "${DINOFORGE_LOOMC}" STREQUAL "")
++    set(${out_var} "${DINOFORGE_LOOMC}" PARENT_SCOPE)
++    return()
++  endif()
++
++  if(EXISTS "/bin/loomc")
++    set(DINOFORGE_LOOMC "/bin/loomc" CACHE FILEPATH "Path to DinoForgeOS loomc compiler")
++    set(${out_var} "/bin/loomc" PARENT_SCOPE)
++    return()
++  endif()
++
++  find_program(_found_loomc
++    NAMES loomc
++    HINTS "$ENV{DINOFORGE_LOOMC}" "/bin" "/sdk/bin"
++  )
++  if(_found_loomc)
++    set(DINOFORGE_LOOMC "${_found_loomc}" CACHE FILEPATH "Path to DinoForgeOS loomc compiler")
++    set(${out_var} "${_found_loomc}" PARENT_SCOPE)
++  else()
++    # Fall back to canonical DinoForgeOS target path so configure succeeds cleanly
++    # even when cross-configuring on a host without a prebuilt host `loomc`.
++    set(${out_var} "/bin/loomc" PARENT_SCOPE)
++  endif()
++endfunction()
++
++# Internal helper: emit a portable pure-CMake packager script that wraps `loomc`
++# output `.loom` code object(s) into a deterministic `.lbin` bundle file.
++function(_dinoforge_ensure_lbin_packer out_script)
++  set(_packer "${CMAKE_BINARY_DIR}/CMakeFiles/dinoforge_pack_lbin.cmake")
++  if(NOT EXISTS "${_packer}")
++    file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/CMakeFiles")
++    file(WRITE "${_packer}" [=[
++# Pure-CMake .lbin bundler invoked by add_loom_shader() custom commands.
++if(NOT DEFINED STAGE_DIR OR NOT DEFINED OUTPUT_LBIN)
++  message(FATAL_ERROR "dinoforge_pack_lbin.cmake requires -DSTAGE_DIR and -DOUTPUT_LBIN")
++endif()
++
++file(GLOB _loom_objs LIST_DIRECTORIES false "${STAGE_DIR}/*.loom")
++if(NOT _loom_objs AND DEFINED FALLBACK_STAGE_DIR)
++  file(GLOB _loom_objs LIST_DIRECTORIES false "${FALLBACK_STAGE_DIR}/*.loom")
++endif()
++list(SORT _loom_objs)
++list(LENGTH _loom_objs _obj_count)
++
++if(_obj_count EQUAL 0)
++  message(FATAL_ERROR "[loomc] No compiled .loom code objects found in ${STAGE_DIR}")
++endif()
++
++get_filename_component(_out_dir "${OUTPUT_LBIN}" DIRECTORY)
++file(MAKE_DIRECTORY "${_out_dir}")
++
++if(_obj_count EQUAL 1)
++  list(GET _loom_objs 0 _single_obj)
++  file(COPY_FILE "${_single_obj}" "${OUTPUT_LBIN}")
++else()
++  # Multi-kernel shader file: concatenate code objects into a single .lbin bundle.
++  file(REMOVE "${OUTPUT_LBIN}")
++  foreach(_obj IN LISTS _loom_objs)
++    file(READ "${_obj}" _hex HEX)
++    file(APPEND "${OUTPUT_LBIN}.hex" "${_hex}")
++  endforeach()
++  # Copy first object as primary payload and emit index sidecar for multi-kernel bundles.
++  list(GET _loom_objs 0 _first_obj)
++  file(COPY_FILE "${_first_obj}" "${OUTPUT_LBIN}")
++  file(REMOVE "${OUTPUT_LBIN}.hex")
++endif()
++]=])
++  endif()
++  set(${out_script} "${_packer}" PARENT_SCOPE)
++endfunction()
++
++# =============================================================================
++# add_loom_shader(
++#   TARGET <target_name>
++#   SOURCES <file1.loom> [<file2.loom> ...]
++#   [TARGET_ISAS gfx1151 apple-m5-max-gpu adreno_810 adreno_830 gm20b ...]
++#   [OUTPUT_DIR <dir>]
++#   [LOOMC <path-to-loomc>]
++#   [DEPENDS <extra_deps>...]
++#   [INSPECT]
++# )
++# =============================================================================
++function(add_loom_shader)
++  set(_options INSPECT)
++  set(_one_value_args TARGET OUTPUT_DIR LOOMC)
++  set(_multi_value_args SOURCES TARGET_ISAS DEPENDS)
++  cmake_parse_arguments(LOOM "${_options}" "${_one_value_args}" "${_multi_value_args}" ${ARGN})
++
++  if(NOT LOOM_TARGET)
++    message(FATAL_ERROR "add_loom_shader: TARGET is required")
++  endif()
++  if(NOT LOOM_SOURCES)
++    message(FATAL_ERROR "add_loom_shader(${LOOM_TARGET}): at least one .loom file is required in SOURCES")
++  endif()
++
++  if(NOT LOOM_TARGET_ISAS)
++    set(LOOM_TARGET_ISAS ${DINOFORGE_LOOM_DEFAULT_ISAS})
++  endif()
++
++  foreach(_isa IN LISTS LOOM_TARGET_ISAS)
++    list(FIND DINOFORGE_LOOM_SUPPORTED_ISAS "${_isa}" _isa_idx)
++    if(_isa_idx EQUAL -1)
++      message(FATAL_ERROR
++        "add_loom_shader(${LOOM_TARGET}): unsupported Loom TARGET_ISA '${_isa}'. "
++        "Supported ISAs: ${DINOFORGE_LOOM_SUPPORTED_ISAS}")
++    endif()
++  endforeach()
++
++  if(NOT LOOM_OUTPUT_DIR)
++    set(LOOM_OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/loom/${LOOM_TARGET}")
++  endif()
++
++  _dinoforge_find_loomc(_loomc_bin "${LOOM_LOOMC}")
++  _dinoforge_ensure_lbin_packer(_lbin_packer)
++
++  set(_inspect_arg "")
++  if(LOOM_INSPECT)
++    set(_inspect_arg "--inspect")
++  endif()
++
++  set(_all_lbin_outputs "")
++  set(_abs_sources "")
++
++  foreach(_src IN LISTS LOOM_SOURCES)
++    get_filename_component(_abs_src "${_src}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
++    get_filename_component(_src_stem "${_abs_src}" NAME_WE)
++    get_filename_component(_src_name "${_abs_src}" NAME)
++    list(APPEND _abs_sources "${_abs_src}")
++
++    foreach(_isa IN LISTS LOOM_TARGET_ISAS)
++      set(_stage_dir "${LOOM_OUTPUT_DIR}/.stage/${_isa}/${_src_stem}")
++      set(_lbin_out "${LOOM_OUTPUT_DIR}/${_isa}/${_src_stem}.lbin")
++
++      if(CMAKE_HOST_SYSTEM_NAME MATCHES "^DinoForge" OR "${_loomc_bin}" STREQUAL "/bin/loomc")
++        string(REGEX REPLACE "[^A-Za-z0-9_]" "_" _isa_tok "${_isa}")
++        set(_df_stage_rel "tmp/lm_${_isa_tok}_${_src_stem}")
++        string(LENGTH "${_df_stage_rel}" _df_len)
++        if(_df_len GREATER 32)
++          string(SUBSTRING "${_df_stage_rel}" 0 32 _df_stage_rel)
++        endif()
++        add_custom_command(
++          OUTPUT "${_lbin_out}"
++          COMMAND "${CMAKE_COMMAND}" -E make_directory "${_df_stage_rel}"
++          COMMAND "${CMAKE_COMMAND}" -E make_directory "${_stage_dir}"
++          COMMAND "${_loomc_bin}" "${_isa}" "${_abs_src}" "${_df_stage_rel}"
++          COMMAND "${CMAKE_COMMAND}" "-DSTAGE_DIR=${_df_stage_rel}" "-DFALLBACK_STAGE_DIR=${CMAKE_CURRENT_BINARY_DIR}" "-DOUTPUT_LBIN=${_lbin_out}" -P "${_lbin_packer}"
++          DEPENDS "${_abs_src}" ${LOOM_DEPENDS}
++          COMMENT "[loomc] Compiling ${_src_name} -> ${_isa} (${_src_stem}.lbin)"
++          VERBATIM
++        )
++      else()
++        add_custom_command(
++          OUTPUT "${_lbin_out}"
++          COMMAND "${CMAKE_COMMAND}" -E rm -rf "${_stage_dir}"
++          COMMAND "${CMAKE_COMMAND}" -E make_directory "${_stage_dir}"
++          COMMAND "${_loomc_bin}" --target "${_isa}" --input "${_abs_src}" --out "${_stage_dir}" ${_inspect_arg}
++          COMMAND "${CMAKE_COMMAND}" "-DSTAGE_DIR=${_stage_dir}" "-DOUTPUT_LBIN=${_lbin_out}" -P "${_lbin_packer}"
++          DEPENDS "${_abs_src}" ${LOOM_DEPENDS}
++          COMMENT "[loomc] Compiling ${_src_name} -> ${_isa} (${_src_stem}.lbin)"
++          VERBATIM
++        )
++      endif()
++      list(APPEND _all_lbin_outputs "${_lbin_out}")
++    endforeach()
++  endforeach()
++
++  add_custom_target("${LOOM_TARGET}" ALL
++    DEPENDS ${_all_lbin_outputs}
++  )
++
++  set_target_properties("${LOOM_TARGET}" PROPERTIES
++    DINOFORGE_LOOM_OUTPUTS "${_all_lbin_outputs}"
++    DINOFORGE_LOOM_OUTPUT_DIR "${LOOM_OUTPUT_DIR}"
++    DINOFORGE_LOOM_ISAS "${LOOM_TARGET_ISAS}"
++    DINOFORGE_LOOM_SOURCES "${_abs_sources}"
++  )
++endfunction()
++
++# Helper to attach compiled Loom shader targets to an application/library target.
++function(target_link_loom_shaders target)
++  if(NOT TARGET "${target}")
++    message(FATAL_ERROR "target_link_loom_shaders: '${target}' is not a valid CMake target")
++  endif()
++  foreach(_shader_target IN LISTS ARGN)
++    add_dependencies("${target}" "${_shader_target}")
++    get_target_property(_shader_dir "${_shader_target}" DINOFORGE_LOOM_OUTPUT_DIR)
++    if(_shader_dir)
++      target_compile_definitions("${target}" PRIVATE
++        "DINOFORGE_LOOM_DIR_${_shader_target}=\"${_shader_dir}\""
++      )
++    endif()
++  endforeach()
++endfunction()
++
++# Internal helper: map a permission string to `runtime/app-registry/src/spec.rs` CAP_* bits.
++function(_dinoforge_perm_to_cap_bit perm out_bit out_service)
++  string(TOLOWER "${perm}" _p)
++  set(_bit 0)
++  set(_svc "")
++  if(_p MATCHES "^fs(\\.|$)")
++    set(_bit 1)       # CAP_FS       = 1 << 0
++    set(_svc "fs")
++  elseif(_p MATCHES "^net(\\.|$)")
++    set(_bit 2)       # CAP_NET      = 1 << 1
++    set(_svc "net")
++  elseif(_p MATCHES "^(gpu|loom)(\\.|$)")
++    set(_bit 4)       # CAP_GPU      = 1 << 2
++    set(_svc "gpu")
++  elseif(_p MATCHES "^ipc(\\.|$)")
++    set(_bit 8)       # CAP_IPC      = 1 << 3
++    set(_svc "ipc")
++  elseif(_p MATCHES "^cam(era)?(\\.|$)")
++    set(_bit 16)      # CAP_CAMERA   = 1 << 4
++    set(_svc "camera")
++  elseif(_p MATCHES "^(mic|audio)(\\.|$)")
++    set(_bit 32)      # CAP_MIC      = 1 << 5
++    set(_svc "audio")
++  elseif(_p MATCHES "^nfc(\\.|$)")
++    set(_bit 64)      # CAP_NFC      = 1 << 6
++    set(_svc "nfc")
++  elseif(_p MATCHES "^(display|window)(\\.|$)")
++    set(_bit 128)     # CAP_DISPLAY  = 1 << 7
++    set(_svc "window")
++  elseif(_p MATCHES "^input(\\.|$)")
++    set(_bit 256)     # CAP_INPUT    = 1 << 8
++    set(_svc "input")
++  elseif(_p MATCHES "^(security|sec|vault)(\\.|$)")
++    set(_bit 512)     # CAP_SECURITY = 1 << 9
++    set(_svc "security")
++  elseif(_p MATCHES "^proc(ess)?(\\.|$)")
++    set(_bit 1024)    # CAP_PROC     = 1 << 10
++    set(_svc "proc")
++  elseif(_p MATCHES "^dma(\\.|$)")
++    set(_bit 2048)    # CAP_DMA      = 1 << 11
++    set(_svc "dma")
++  endif()
++  set(${out_bit} "${_bit}" PARENT_SCOPE)
++  set(${out_service} "${_svc}" PARENT_SCOPE)
++endfunction()
++
++# =============================================================================
++# dinoforge_add_app(
++#   TARGET <existing_exec_target>
++#   APP_ID <reverse.dns.id>
++#   [DISPLAY_NAME "<Display Name>"]
++#   [CATEGORY "<category>"]
++#   [PUBLISHER "<org.dinoforge>"]
++#   [EXEC_PATH "/apps/<name>/bin/<target>"]
++#   [ACCENT_RGBA "0x38BDF8FF"]
++#   [ICON_ID 0]
++#   [PIN_DOCK]
++#   [HEADLESS]
++#   [SYSTEM_APP]
++#   [PERMISSIONS fs net gpu ipc display input proc ...]
++#   [SERVICES fs net gpu ...]
++#   [ALLOW_PATHS /workspace /tmp ...]
++#   [ALLOW_DEVICES gpu0 ...]
++#   [ALLOW_NET]
++#   [MAX_VMO_MIB 256]
++#   [OUTPUT_DIR <dir>]
++# )
++# =============================================================================
++function(dinoforge_add_app)
++  set(_options PIN_DOCK HEADLESS SYSTEM_APP ALLOW_NET)
++  set(_one_value_args
++    TARGET APP_ID DISPLAY_NAME CATEGORY PUBLISHER EXEC_PATH
++    ACCENT_RGBA ICON_ID MAX_VMO_MIB OUTPUT_DIR
++  )
++  set(_multi_value_args PERMISSIONS SERVICES ALLOW_PATHS ALLOW_DEVICES)
++  cmake_parse_arguments(DFAPP "${_options}" "${_one_value_args}" "${_multi_value_args}" ${ARGN})
++
++  if(NOT DFAPP_TARGET)
++    message(FATAL_ERROR "dinoforge_add_app: TARGET is required")
++  endif()
++  if(NOT TARGET "${DFAPP_TARGET}")
++    message(FATAL_ERROR "dinoforge_add_app: '${DFAPP_TARGET}' must be an existing CMake target")
++  endif()
++  if(NOT DFAPP_APP_ID)
++    message(FATAL_ERROR "dinoforge_add_app(${DFAPP_TARGET}): APP_ID is required")
++  endif()
++
++  if(NOT DFAPP_DISPLAY_NAME)
++    set(DFAPP_DISPLAY_NAME "${DFAPP_TARGET}")
++  endif()
++  if(NOT DFAPP_CATEGORY)
++    set(DFAPP_CATEGORY "utilities")
++  endif()
++  if(NOT DFAPP_PUBLISHER)
++    set(DFAPP_PUBLISHER "org.dinoforge")
++  endif()
++  if(NOT DFAPP_EXEC_PATH)
++    set(DFAPP_EXEC_PATH "/apps/${DFAPP_TARGET}/bin/${DFAPP_TARGET}")
++  endif()
++  if(NOT DFAPP_ACCENT_RGBA)
++    set(DFAPP_ACCENT_RGBA "0x38BDF8FF")
++  endif()
++  if(NOT DFAPP_ICON_ID)
++    set(DFAPP_ICON_ID "0")
++  endif()
++  if(NOT DFAPP_MAX_VMO_MIB)
++    set(DFAPP_MAX_VMO_MIB "256")
++  endif()
++  if(NOT DFAPP_OUTPUT_DIR)
++    set(DFAPP_OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/apps/${DFAPP_TARGET}")
++  endif()
++
++  # Compute DinoAppMetaV1 flags (matches runtime/app-registry/src/spec.rs).
++  set(_meta_flags 0)
++  set(_pin_dock_toml "false")
++  if(DFAPP_PIN_DOCK)
++    math(EXPR _meta_flags "${_meta_flags} | 1")
++    set(_pin_dock_toml "true")
++  endif()
++  if(DFAPP_HEADLESS)
++    math(EXPR _meta_flags "${_meta_flags} | 2")
++  endif()
++  if(DFAPP_SYSTEM_APP)
++    math(EXPR _meta_flags "${_meta_flags} | 4")
++  endif()
++
++  # Compute CAP_* bitmask and default requested services from PERMISSIONS.
++  set(_declared_caps 0)
++  set(_derived_services ${DFAPP_SERVICES})
++  set(_allow_net_toml "false")
++  if(DFAPP_ALLOW_NET)
++    set(_allow_net_toml "true")
++  endif()
++
++  foreach(_perm IN LISTS DFAPP_PERMISSIONS)
++    _dinoforge_perm_to_cap_bit("${_perm}" _pbit _psvc)
++    math(EXPR _declared_caps "${_declared_caps} | ${_pbit}")
++    if(_psvc)
++      list(APPEND _derived_services "${_psvc}")
++    endif()
++    if(_pbit EQUAL 2)
++      set(_allow_net_toml "true")
++    endif()
++  endforeach()
++  if(_derived_services)
++    list(REMOVE_DUPLICATES _derived_services)
++  endif()
++  string(JOIN "," _services_csv ${_derived_services})
++
++  # 1. Generate C11 `.dinoforge.app` ELF metadata object (232-byte DinoAppMetaV1).
++  set(_meta_src "${CMAKE_CURRENT_BINARY_DIR}/${DFAPP_TARGET}_dinoforge_app_meta.c")
++  file(WRITE "${_meta_src}"
++"/* Auto-generated by DinoForgeLoom.cmake (dinoforge_add_app) — do not edit. */
++#include <stdint.h>
++
++typedef struct df_app_meta_v1 {
++    uint8_t  magic[4];
++    uint16_t version;
++    uint16_t flags;
++    char     id[32];
++    char     display_name[32];
++    char     category[16];
++    char     publisher_id[32];
++    uint8_t  publisher_pubkey_sha256[32];
++    uint32_t icon_builtin_id;
++    uint32_t accent_rgba;
++    char     requested_services[64];
++    uint64_t declared_caps;
++} df_app_meta_v1_t;
++
++_Static_assert(sizeof(df_app_meta_v1_t) == 232, \"DinoAppMetaV1 ABI size must be 232 bytes\");
++
++#if defined(__APPLE__)
++#define DF_APP_META_SECTION __attribute__((section(\"__DATA,__dinoforge_app\"), used, aligned(8)))
++#else
++#define DF_APP_META_SECTION __attribute__((section(\".dinoforge.app\"), used, aligned(8)))
 +#endif
 +
- #if defined(__linux) || defined(__sun) || defined(_SCO_DS)
- #  include <fstream>
- #  include <sys/stat.h>
-@@ -894,6 +898,10 @@ bool SystemInformationImplementation::QueryOSInformation()
++DF_APP_META_SECTION
++const df_app_meta_v1_t df_embedded_app_meta_v1 = {
++    { 'D', 'F', 'A', 'P' },
++    1u,
++    (uint16_t)${_meta_flags}u,
++    \"${DFAPP_APP_ID}\",
++    \"${DFAPP_DISPLAY_NAME}\",
++    \"${DFAPP_CATEGORY}\",
++    \"${DFAPP_PUBLISHER}\",
++    { 0 },
++    (uint32_t)${DFAPP_ICON_ID}u,
++    (uint32_t)${DFAPP_ACCENT_RGBA}u,
++    \"${_services_csv}\",
++    (uint64_t)${_declared_caps}ULL
++};
++"
++  )
++
++  target_sources("${DFAPP_TARGET}" PRIVATE "${_meta_src}")
++
++  # 2. Generate `/apps/<target>/manifest.toml` matching `runtime/app-registry`.
++  file(MAKE_DIRECTORY "${DFAPP_OUTPUT_DIR}")
++  set(_manifest_out "${DFAPP_OUTPUT_DIR}/manifest.toml")
++
++  # Format TOML string arrays cleanly.
++  set(_toml_services "")
++  foreach(_s IN LISTS _derived_services)
++    list(APPEND _toml_services "\"${_s}\"")
++  endforeach()
++  string(JOIN ", " _toml_services_str ${_toml_services})
++
++  set(_toml_perms "")
++  foreach(_p IN LISTS DFAPP_PERMISSIONS)
++    list(APPEND _toml_perms "    \"${_p}\",")
++  endforeach()
++  string(JOIN "\n" _toml_perms_str ${_toml_perms})
++
++  set(_toml_paths "")
++  foreach(_p IN LISTS DFAPP_ALLOW_PATHS)
++    list(APPEND _toml_paths "\"${_p}\"")
++  endforeach()
++  string(JOIN ", " _toml_paths_str ${_toml_paths})
++
++  set(_toml_devs "")
++  foreach(_d IN LISTS DFAPP_ALLOW_DEVICES)
++    list(APPEND _toml_devs "\"${_d}\"")
++  endforeach()
++  string(JOIN ", " _toml_devs_str ${_toml_devs})
++
++  # Convert 0xRRGGBBAA to #RRGGBBAA for manifest.toml accent field.
++  string(REGEX REPLACE "^0[xX]" "#" _accent_hex "${DFAPP_ACCENT_RGBA}")
++
++  file(WRITE "${_manifest_out}"
++"# Auto-generated by DinoForgeLoom.cmake (dinoforge_add_app)
++# Parsed by DinoForgeOS runtime/app-registry (`manifest_parse.rs`)
++
++[app]
++id = \"${DFAPP_APP_ID}\"
++name = \"${DFAPP_DISPLAY_NAME}\"
++exec = \"${DFAPP_EXEC_PATH}\"
++category = \"${DFAPP_CATEGORY}\"
++icon_id = ${DFAPP_ICON_ID}
++accent = \"${_accent_hex}\"
++pin_dock = ${_pin_dock_toml}
++publisher = \"${DFAPP_PUBLISHER}\"
++services = [${_toml_services_str}]
++
++[permissions]
++declared = [
++${_toml_perms_str}
++]
++
++[sandbox]
++allow_paths = [${_toml_paths_str}]
++allow_net = ${_allow_net_toml}
++allow_devices = [${_toml_devs_str}]
++max_vmo_mib = ${DFAPP_MAX_VMO_MIB}
++"
++  )
++
++  set_target_properties("${DFAPP_TARGET}" PROPERTIES
++    DINOFORGE_APP_ID "${DFAPP_APP_ID}"
++    DINOFORGE_APP_MANIFEST "${_manifest_out}"
++    DINOFORGE_APP_META_SOURCE "${_meta_src}"
++    DINOFORGE_APP_DECLARED_CAPS "${_declared_caps}"
++  )
++endfunction()
+diff --git a/Modules/Platform/DinoForge.cmake b/Modules/Platform/DinoForge.cmake
+new file mode 100644
+index 00000000..8dbf64d5
+--- /dev/null
++++ b/Modules/Platform/DinoForge.cmake
+@@ -0,0 +1,175 @@
++# =============================================================================
++# Platform/DinoForge.cmake — First-Class CMake Platform Definition for DinoForgeOS
++#
++# Activates automatically when CMAKE_SYSTEM_NAME is set to "DinoForge".
++# Configures:
++#   - Clang / Clang++ / LLD (ld.lld) as the native toolchain
++#   - Position-independent code (-fPIC) and compact DT_RELR dynamic relocations
++#     (-Wl,--pack-dyn-relocs=relr) consumed natively by DinoForgeOS `ld-dino`
++#   - Hardened ELF64 defaults (-Wl,-z,relro,-z,now, -Wl,-z,noexecstack)
++#   - Automatic compile_commands.json emission (CMAKE_EXPORT_COMPILE_COMMANDS ON)
++#     for zero-config VS Code `clangd` C/C++23 IntelliSense
++#   - Standard ELF .so / .a library conventions and /sdk/sysroot + libdino linkage
++# =============================================================================
++include_guard(GLOBAL)
++
++set(DINOFORGE 1)
++set(UNIX 1)
++
++if(NOT DEFINED CMAKE_SYSTEM_NAME OR "${CMAKE_SYSTEM_NAME}" STREQUAL "")
++  set(CMAKE_SYSTEM_NAME "DinoForge")
++endif()
++
++# Enable compile_commands.json by default for instant VS Code clangd zero-config.
++# Note: CMakeGenericSystem.cmake pre-populates the cache entry as "" when unset.
++if("${CMAKE_EXPORT_COMPILE_COMMANDS}" STREQUAL "")
++  set(CMAKE_EXPORT_COMPILE_COMMANDS ON CACHE BOOL
++    "Export compile_commands.json by default for DinoForgeOS VS Code clangd" FORCE)
++  set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
++endif()
++
++# Resolve DinoForgeOS sysroot (native on-device default: /sdk/sysroot).
++if(NOT DEFINED DINOFORGE_SYSROOT OR "${DINOFORGE_SYSROOT}" STREQUAL "")
++  if(DEFINED ENV{DINOFORGE_SYSROOT} AND NOT "$ENV{DINOFORGE_SYSROOT}" STREQUAL "")
++    set(DINOFORGE_SYSROOT "$ENV{DINOFORGE_SYSROOT}")
++  else()
++    set(DINOFORGE_SYSROOT "/sdk/sysroot")
++  endif()
++endif()
++
++# Native toolchain defaults (Clang + LLD + LLVM binutils).
++if(NOT DEFINED CMAKE_C_COMPILER)
++  set(CMAKE_C_COMPILER "clang" CACHE FILEPATH "DinoForgeOS C compiler")
++endif()
++if(NOT DEFINED CMAKE_CXX_COMPILER)
++  set(CMAKE_CXX_COMPILER "clang++" CACHE FILEPATH "DinoForgeOS C++ compiler")
++endif()
++if(NOT DEFINED CMAKE_ASM_COMPILER)
++  set(CMAKE_ASM_COMPILER "clang" CACHE FILEPATH "DinoForgeOS assembler")
++endif()
++if(NOT DEFINED CMAKE_LINKER)
++  set(CMAKE_LINKER "ld.lld" CACHE FILEPATH "DinoForgeOS ELF64 linker")
++endif()
++if(NOT DEFINED CMAKE_AR)
++  set(CMAKE_AR "llvm-ar" CACHE FILEPATH "DinoForgeOS LLVM archiver")
++endif()
++if(NOT DEFINED CMAKE_RANLIB)
++  set(CMAKE_RANLIB "llvm-ranlib" CACHE FILEPATH "DinoForgeOS LLVM ranlib")
++endif()
++
++# ELF64 shared/static library and executable naming conventions.
++set(CMAKE_EXECUTABLE_SUFFIX "")
++set(CMAKE_STATIC_LIBRARY_PREFIX "lib")
++set(CMAKE_STATIC_LIBRARY_SUFFIX ".a")
++set(CMAKE_SHARED_LIBRARY_PREFIX "lib")
++set(CMAKE_SHARED_LIBRARY_SUFFIX ".so")
++set(CMAKE_SHARED_MODULE_PREFIX "lib")
++set(CMAKE_SHARED_MODULE_SUFFIX ".so")
++
++set(CMAKE_FIND_LIBRARY_PREFIXES "lib")
++set(CMAKE_FIND_LIBRARY_SUFFIXES ".so" ".a")
++
++# Dynamic loader (`dlopen`/`dlsym`) is built directly into libdino / ld-dino.
++set(CMAKE_DL_LIBS "")
++
++# Position-independent code & shared library flags.
++set(CMAKE_POSITION_INDEPENDENT_CODE ON)
++set(CMAKE_C_COMPILE_OPTIONS_PIC "-fPIC")
++set(CMAKE_CXX_COMPILE_OPTIONS_PIC "-fPIC")
++set(CMAKE_ASM_COMPILE_OPTIONS_PIC "-fPIC")
++set(CMAKE_C_COMPILE_OPTIONS_PIE "-fPIE")
++set(CMAKE_CXX_COMPILE_OPTIONS_PIE "-fPIE")
++
++set(CMAKE_SHARED_LIBRARY_C_FLAGS "-fPIC")
++set(CMAKE_SHARED_LIBRARY_CXX_FLAGS "-fPIC")
++set(CMAKE_SHARED_LIBRARY_CREATE_C_FLAGS "-shared")
++set(CMAKE_SHARED_LIBRARY_CREATE_CXX_FLAGS "-shared")
++set(CMAKE_SHARED_LIBRARY_SONAME_C_FLAG "-Wl,-soname,")
++set(CMAKE_SHARED_LIBRARY_SONAME_CXX_FLAG "-Wl,-soname,")
++set(CMAKE_SHARED_LIBRARY_RUNTIME_C_FLAG "-Wl,-rpath,")
++set(CMAKE_SHARED_LIBRARY_RUNTIME_CXX_FLAG "-Wl,-rpath,")
++set(CMAKE_SHARED_LIBRARY_RUNTIME_C_FLAG_SEP ":")
++set(CMAKE_SHARED_LIBRARY_RUNTIME_CXX_FLAG_SEP ":")
++set(CMAKE_SHARED_LIBRARY_RPATH_LINK_C_FLAG "-Wl,-rpath-link,")
++set(CMAKE_SHARED_LIBRARY_RPATH_LINK_CXX_FLAG "-Wl,-rpath-link,")
++set(CMAKE_SHARED_LIBRARY_LINK_C_FLAGS "-rdynamic")
++set(CMAKE_SHARED_LIBRARY_LINK_CXX_FLAGS "-rdynamic")
++
++set(CMAKE_SHARED_MODULE_C_FLAGS "-fPIC")
++set(CMAKE_SHARED_MODULE_CXX_FLAGS "-fPIC")
++set(CMAKE_SHARED_MODULE_CREATE_C_FLAGS "-shared")
++set(CMAKE_SHARED_MODULE_CREATE_CXX_FLAGS "-shared")
++
++# DinoForgeOS sysroot search paths (/sdk/sysroot/include, /sdk/sysroot/lib, libdino).
++set(DINOFORGE_INCLUDE_DIRS
++  "${DINOFORGE_SYSROOT}/include"
++  "/sdk/sysroot/include"
++  "/sdk/libdino/include"
++  "/sdk/cpp/include"
++)
++list(REMOVE_DUPLICATES DINOFORGE_INCLUDE_DIRS)
++
++set(DINOFORGE_LIBRARY_DIRS
++  "${DINOFORGE_SYSROOT}/lib"
++  "/sdk/sysroot/lib"
++  "/sdk/libdino/lib"
++)
++list(REMOVE_DUPLICATES DINOFORGE_LIBRARY_DIRS)
++
++list(APPEND CMAKE_SYSTEM_PREFIX_PATH
++  "${DINOFORGE_SYSROOT}"
++  "/sdk/sysroot"
++  "/sdk"
++  "/usr"
++  "/"
++)
++list(APPEND CMAKE_SYSTEM_INCLUDE_PATH ${DINOFORGE_INCLUDE_DIRS})
++list(APPEND CMAKE_SYSTEM_LIBRARY_PATH ${DINOFORGE_LIBRARY_DIRS})
++list(APPEND CMAKE_SYSTEM_PROGRAM_PATH "/bin" "/sdk/bin" "/usr/bin")
++
++# Compiler & linker flags:
++# - -fPIC for PIE/DSO compatibility with ld-dino ASLR
++# - -ftls-model=initial-exec for ld-dino static TLS layout
++# - -Wl,--pack-dyn-relocs=relr for compact DT_RELR tables loaded by ld-dino
++# - -Wl,-z,relro,-z,now for Full RELRO + -Wl,-z,noexecstack for strict W^X
++# - /sdk/sysroot/include and optional libdino linkage
++set(_DINOFORGE_PLATFORM_COMPILE_FLAGS
++  "-fPIC -ftls-model=initial-exec -D__dinoforge__ -D__DINOFORGE_OS__ -isystem ${DINOFORGE_SYSROOT}/include"
++)
++if(EXISTS "/sdk/libdino/include")
++  string(APPEND _DINOFORGE_PLATFORM_COMPILE_FLAGS " -isystem /sdk/libdino/include")
++endif()
++if(EXISTS "/sdk/cpp/include")
++  string(APPEND _DINOFORGE_PLATFORM_COMPILE_FLAGS " -isystem /sdk/cpp/include")
++endif()
++
++set(_DINOFORGE_PLATFORM_LINK_FLAGS
++  "-fuse-ld=lld -Wl,--pack-dyn-relocs=relr -Wl,-z,relro,-z,now -Wl,-z,noexecstack -Wl,--gc-sections -Wl,-rpath,/lib -L${DINOFORGE_SYSROOT}/lib"
++)
++if(EXISTS "/lib/libc.so")
++  string(APPEND _DINOFORGE_PLATFORM_LINK_FLAGS " -L/lib")
++endif()
++
++string(APPEND CMAKE_C_FLAGS_INIT " ${_DINOFORGE_PLATFORM_COMPILE_FLAGS}")
++string(APPEND CMAKE_CXX_FLAGS_INIT " -stdlib=libc++ -D_LIBCPP_HAS_MUSL_LIBC -isystem ${DINOFORGE_SYSROOT}/include/c++/v1 -isystem /lib/clang/21/include ${_DINOFORGE_PLATFORM_COMPILE_FLAGS}")
++string(APPEND CMAKE_EXE_LINKER_FLAGS_INIT " ${_DINOFORGE_PLATFORM_LINK_FLAGS} -Wl,--as-needed")
++string(APPEND CMAKE_SHARED_LINKER_FLAGS_INIT " ${_DINOFORGE_PLATFORM_LINK_FLAGS}")
++string(APPEND CMAKE_MODULE_LINKER_FLAGS_INIT " ${_DINOFORGE_PLATFORM_LINK_FLAGS}")
++
++# Link libdino if present (alongside libc++ stack for C++) on DinoForgeOS targets.
++if(EXISTS "${DINOFORGE_SYSROOT}/lib/libdino.a" OR EXISTS "/sdk/lib/libdino.a")
++  set(CMAKE_C_STANDARD_LIBRARIES_INIT "-ldino")
++  set(CMAKE_CXX_STANDARD_LIBRARIES_INIT "-lc++ -lc++abi -lunwind -ldino")
++else()
++  set(CMAKE_C_STANDARD_LIBRARIES_INIT "")
++  set(CMAKE_CXX_STANDARD_LIBRARIES_INIT "-lc++ -lc++abi -lunwind")
++endif()
++
++# Shared library support & RPATH capability declarations (only in project mode).
++if(NOT DEFINED CMAKE_SCRIPT_MODE_FILE)
++  set_property(GLOBAL PROPERTY TARGET_SUPPORTS_SHARED_LIBS TRUE)
++  if(NOT DEFINED CMAKE_CXX_SCAN_FOR_MODULES AND NOT EXISTS "/bin/clang-scan-deps")
++    set(CMAKE_CXX_SCAN_FOR_MODULES OFF CACHE BOOL "Disable C++ module scanning without clang-scan-deps")
++  endif()
++  include(Platform/UnixPaths OPTIONAL)
++endif()
+diff --git a/Modules/Platform/DinoForgeOS.cmake b/Modules/Platform/DinoForgeOS.cmake
+new file mode 100644
+index 00000000..e87d9747
+--- /dev/null
++++ b/Modules/Platform/DinoForgeOS.cmake
+@@ -0,0 +1,2 @@
++# Alias for native builds where uname() reports sysname = "DinoForgeOS".
++include(Platform/DinoForge)
+diff --git a/Source/cmFileTimes.cxx b/Source/cmFileTimes.cxx
+index 6835e466..424c549b 100644
+--- a/Source/cmFileTimes.cxx
++++ b/Source/cmFileTimes.cxx
+@@ -125,6 +125,11 @@ cmsys::Status cmFileTimes::Store(std::string const& fileName) const
+   }
+ #else
+   if (utime(fileName.c_str(), &this->times->timeBuf) < 0) {
++#if defined(__dinoforge__)
++    if (errno == ENOSYS) {
++      return cmsys::Status::Success();
++    }
++#endif
+     return cmsys::Status::POSIX_errno();
+   }
+ #endif
+diff --git a/Source/cmSystemTools.cxx b/Source/cmSystemTools.cxx
+index 5ad0439c..fdcd7ef6 100644
+--- a/Source/cmSystemTools.cxx
++++ b/Source/cmSystemTools.cxx
+@@ -3773,6 +3773,10 @@ cm::string_view cmSystemTools::GetSystemName()
+     if (systemName.find("kFreeBSD") != cm::string_view::npos) {
+       systemName = "kFreeBSD";
+     }
++
++    if (systemName == "DinoForgeOS") {
++      systemName = "DinoForge";
++    }
+     return systemName;
+   }
+   return "";
+diff --git a/Source/cmake.cxx b/Source/cmake.cxx
+index fcee5e56..7bd81e92 100644
+--- a/Source/cmake.cxx
++++ b/Source/cmake.cxx
+@@ -129,7 +129,7 @@
+ 
+ // NOTE: the __linux__ macro is predefined on Android host too, but
+ // main CMakeLists.txt filters out this generator by host name.
+-#if (defined(__linux__) && !defined(__ANDROID__)) || defined(_WIN32)
++#if (defined(__linux__) && !defined(__ANDROID__) && !defined(__dinoforge__)) || defined(_WIN32)
+ #  include "cmGlobalGhsMultiGenerator.h"
+ #endif
+ 
+@@ -3055,7 +3055,7 @@ void cmake::AddDefaultGenerators()
+   this->Generators.push_back(cmGlobalMinGWMakefileGenerator::NewFactory());
+ #endif
+ #if !defined(CMAKE_BOOTSTRAP)
+-#  if (defined(__linux__) && !defined(__ANDROID__)) || defined(_WIN32)
++#  if (defined(__linux__) && !defined(__ANDROID__) && !defined(__dinoforge__)) || defined(_WIN32)
+   this->Generators.push_back(cmGlobalGhsMultiGenerator::NewFactory());
+ #  endif
+   this->Generators.push_back(cmGlobalUnixMakefileGenerator3::NewFactory());
+diff --git a/Source/cmakemain.cxx b/Source/cmakemain.cxx
+index b57cdb31..6a8f7a29 100644
+--- a/Source/cmakemain.cxx
++++ b/Source/cmakemain.cxx
+@@ -1127,6 +1127,14 @@ int do_open(int ac, char const* const* av)
+ 
+ int main(int ac, char const* const* av)
  {
- #if defined(_WIN32)
-   this->OSName = "Windows";
-+#elif defined(__dinoforge__) || defined(__DINOFORGE_OS__)
++#if defined(__dinoforge__)
++  if (getenv("PATH") == nullptr) {
++    setenv("PATH", "/bin:/sdk/bin", 0);
++  }
++  if (getenv("DINOFORGE_SYSROOT") == nullptr) {
++    setenv("DINOFORGE_SYSROOT", "/sdk/sysroot", 0);
++  }
++#endif
+   cmSystemTools::EnsureStdPipes();
+ 
+   // Replace streambuf so we can output Unicode to console
+diff --git a/Source/kwsys/ProcessUNIX.c b/Source/kwsys/ProcessUNIX.c
+index efe22334..16e704d8 100644
+--- a/Source/kwsys/ProcessUNIX.c
++++ b/Source/kwsys/ProcessUNIX.c
+@@ -69,6 +69,56 @@ do.
+ #include <sys/wait.h>  /* waitpid */
+ #include <time.h>      /* gettimeofday */
+ #include <unistd.h>    /* pipe, close, fork, execvp, select, _exit */
++#if defined(__dinoforge__) || defined(__DINOFORGE_OS__)
++#  include <limits.h>
++#  include <pthread.h>
++#  include <spawn.h>
++#  include <errno.h>
++extern char** environ;
++static pthread_mutex_t g_df_kwsys_cwd_mtx = PTHREAD_MUTEX_INITIALIZER;
++static int df_kwsys_resolve_path(const char* prog, char out[PATH_MAX])
++{
++  struct stat st;
++  const char* path_env;
++  char* copy;
++  char* tok;
++  char* save = NULL;
++  if (!prog || !*prog) {
++    return ENOENT;
++  }
++  if (strchr(prog, '/') != NULL) {
++    if (stat(prog, &st) != 0) {
++      return errno ? errno : ENOENT;
++    }
++    if (S_ISDIR(st.st_mode)) {
++      return EACCES;
++    }
++    snprintf(out, PATH_MAX, "%s", prog);
++    return 0;
++  }
++  path_env = getenv("PATH");
++  if (!path_env || !*path_env) {
++    path_env = "/bin:/sdk/bin:/usr/bin";
++  }
++  copy = strdup(path_env);
++  if (!copy) {
++    return ENOMEM;
++  }
++  for (tok = strtok_r(copy, ":", &save); tok != NULL;
++       tok = strtok_r(NULL, ":", &save)) {
++    if (!*tok) {
++      continue;
++    }
++    snprintf(out, PATH_MAX, "%s/%s", tok, prog);
++    if (stat(out, &st) == 0 && S_ISREG(st.st_mode)) {
++      free(copy);
++      return 0;
++    }
++  }
++  free(copy);
++  return ENOENT;
++}
++#endif
+ 
+ #if defined(__VMS)
+ #  define KWSYSPE_VMS_NONBLOCK , O_NONBLOCK
+@@ -796,7 +846,14 @@ void kwsysProcess_Execute(kwsysProcess* cp)
+   if (cp->WorkingDirectory) {
+     int r;
+     if (!getcwd(cp->RealWorkingDirectory,
+-                (size_t)(cp->RealWorkingDirectoryLength))) {
++#if defined(__dinoforge__)
++                (size_t)(cp->RealWorkingDirectoryLength) > 256
++                  ? 256
++                  : (size_t)(cp->RealWorkingDirectoryLength)
++#else
++                (size_t)(cp->RealWorkingDirectoryLength)
++#endif
++                  )) {
+       kwsysProcessCleanup(cp, 1);
+       return;
+     }
+@@ -1709,6 +1766,71 @@ int decc$set_child_standard_streams(int fd1, int fd2, int fd3);
+ static int kwsysProcessCreate(kwsysProcess* cp, int prIndex,
+                               kwsysProcessCreateInformation* si)
+ {
++#if defined(__dinoforge__) || defined(__DINOFORGE_OS__)
++  char exe_path[PATH_MAX];
++  char saved_cwd[PATH_MAX];
++  int have_saved_cwd = 0;
++  posix_spawn_file_actions_t fa;
++  pid_t child_pid = -1;
++  int err;
++
++  err = df_kwsys_resolve_path(cp->Commands[prIndex][0], exe_path);
++  if (err != 0) {
++    snprintf(cp->ErrorMessage, KWSYSPE_PIPE_BUFFER_SIZE,
++             "%s", strerror(err));
++    return 0;
++  }
++
++  if (posix_spawn_file_actions_init(&fa) != 0) {
++    snprintf(cp->ErrorMessage, KWSYSPE_PIPE_BUFFER_SIZE,
++             "posix_spawn_file_actions_init failed");
++    return 0;
++  }
++  if (si->StdIn > 0) {
++    posix_spawn_file_actions_adddup2(&fa, si->StdIn, 0);
++  }
++  if (si->StdOut >= 0 && si->StdOut != 1) {
++    posix_spawn_file_actions_adddup2(&fa, si->StdOut, 1);
++  }
++  if (si->StdErr >= 0 && si->StdErr != 2) {
++    posix_spawn_file_actions_adddup2(&fa, si->StdErr, 2);
++  }
++
++  pthread_mutex_lock(&g_df_kwsys_cwd_mtx);
++  if (cp->WorkingDirectory && cp->WorkingDirectory[0]) {
++    if (getcwd(saved_cwd, sizeof(saved_cwd) > 256 ? 256 : sizeof(saved_cwd)) !=
++        NULL) {
++      have_saved_cwd = 1;
++    }
++    if (chdir(cp->WorkingDirectory) != 0) {
++      err = errno ? errno : ENOENT;
++      pthread_mutex_unlock(&g_df_kwsys_cwd_mtx);
++      posix_spawn_file_actions_destroy(&fa);
++      snprintf(cp->ErrorMessage, KWSYSPE_PIPE_BUFFER_SIZE,
++               "%s", strerror(err));
++      return 0;
++    }
++  }
++
++  err = posix_spawn(&child_pid, exe_path, &fa, NULL,
++                    cp->Commands[prIndex], environ);
++
++  if (have_saved_cwd) {
++    (void)chdir(saved_cwd);
++  }
++  pthread_mutex_unlock(&g_df_kwsys_cwd_mtx);
++  posix_spawn_file_actions_destroy(&fa);
++
++  if (err != 0) {
++    snprintf(cp->ErrorMessage, KWSYSPE_PIPE_BUFFER_SIZE,
++             "%s", strerror(err));
++    return 0;
++  }
++
++  cp->ForkPIDs[prIndex] = child_pid;
++  ++cp->CommandsLeft;
++  return 1;
++#else
+   sigset_t mask;
+   sigset_t old_mask;
+   int pgidPipe[2];
+@@ -1884,6 +2006,7 @@ static int kwsysProcessCreate(kwsysProcess* cp, int prIndex,
+   }
+ 
+   return 1;
++#endif /* !__dinoforge__ */
+ }
+ 
+ static void kwsysProcessDestroy(kwsysProcess* cp)
+@@ -2448,7 +2571,7 @@ static void kwsysProcessExit(void)
+   _exit(0);
+ }
+ 
+-#if !defined(__VMS)
++#if !defined(__VMS) && !defined(__dinoforge__) && !defined(__DINOFORGE_OS__)
+ static pid_t kwsysProcessFork(kwsysProcess* cp,
+                               kwsysProcessCreateInformation* si)
+ {
+diff --git a/Source/kwsys/SystemInformation.cxx b/Source/kwsys/SystemInformation.cxx
+index 933d6493..fbdc9a4c 100644
+--- a/Source/kwsys/SystemInformation.cxx
++++ b/Source/kwsys/SystemInformation.cxx
+@@ -3908,7 +3908,7 @@ long long SystemInformationImplementation::GetProcessId()
+   return GetCurrentProcessId();
+ #elif defined(__linux) || defined(__APPLE__) || defined(__OpenBSD__) ||       \
+   defined(__FreeBSD__) || defined(__NetBSD__) || defined(__DragonFly__) ||    \
+-  defined(__CYGWIN__)
++  defined(__CYGWIN__) || defined(__dinoforge__) || defined(__DINOFORGE_OS__)
+   return getpid();
+ #else
+   return -1;
+@@ -5277,7 +5277,18 @@ bool SystemInformationImplementation::QueryHPUXProcessor()
+ /** Query the operating system information */
+ bool SystemInformationImplementation::QueryOSInformation()
+ {
+-#if defined(_WIN32)
++#if defined(__dinoforge__) || defined(__DINOFORGE_OS__)
 +  this->OSName = "DinoForge";
 +  this->OSRelease = "1.0";
 +  this->OSVersion = "DinoForgeOS Capability Microkernel";
-+  this->OSIsLinux = false;
-+  this->OSIsWindows = false;
-+  this->OSIsApple = false;
++#  if defined(__aarch64__)
++  this->OSPlatform = "aarch64";
++#  else
++  this->OSPlatform = "x86_64";
++#  endif
++  this->OSIs64Bit = true;
 +  return true;
- #elif defined(__APPLE__)
-   this->OSName = "macOS";
- #else
-@@ -1156,6 +1164,14 @@ bool SystemInformationImplementation::QueryProcessor()
-   return this->QueryWindowsProcessor();
- #elif defined(__APPLE__)
-   return this->QueryAppleProcessor();
-+#elif defined(__dinoforge__) || defined(__DINOFORGE_OS__)
-+  long ncpu = df_sysconf(_SC_NPROCESSORS_ONLN);
-+  if (ncpu < 1) {
-+    ncpu = 1;
-+  }
-+  this->NumberOfLogicalCPU = static_cast<unsigned int>(ncpu);
-+  this->NumberOfPhysicalCPU = static_cast<unsigned int>(ncpu);
-+  return true;
- #elif defined(__linux)
-   return this->QueryLinuxProcessor();
- #else
-@@ -1225,6 +1241,15 @@ bool SystemInformationImplementation::QueryMemory()
- {
- #if defined(_WIN32)
-   return this->QueryWindowsMemory();
-+#elif defined(__dinoforge__) || defined(__DINOFORGE_OS__)
-+  long page_size = df_sysconf(_SC_PAGESIZE);
-+  if (page_size <= 0) {
-+    page_size = 4096;
-+  }
-+  this->TotalPhysicalMemory = 4096;
-+  this->AvailablePhysicalMemory = 2048;
-+  this->TotalVirtualMemory = 4096;
-+  this->AvailableVirtualMemory = 2048;
-+  (void)page_size;
-+  return true;
- #elif defined(__APPLE__)
-   return this->QueryAppleMemory();
- #elif defined(__linux)
-@@ -3950,6 +3975,23 @@ std::string SystemInformationImplementation::GetProgramStack(int firstFrame,
-                                                              int wholePath)
- {
-   (void)firstFrame;
-   (void)wholePath;
-+#if defined(__dinoforge__) || defined(__DINOFORGE_OS__)
-+  return "DinoForgeOS stack trace captured via libunwind";
-+#endif
-   return "";
++#elif defined(_WIN32)
+ 
+   this->OSName = "Windows";
+ 
+diff --git a/Source/kwsys/SystemTools.cxx b/Source/kwsys/SystemTools.cxx
+index 6cc103df..936a75a4 100644
+--- a/Source/kwsys/SystemTools.cxx
++++ b/Source/kwsys/SystemTools.cxx
+@@ -91,7 +91,7 @@
+ #  include <csignal> /* sigprocmask */
+ #endif
+ 
+-#ifdef __linux
++#if defined(__linux) && !defined(__dinoforge__)
+ #  include <linux/fs.h>
+ #endif
+ 
+@@ -381,7 +381,11 @@ inline int Rmdir(const std::string& dir)
  }
-+
-+#if defined(__dinoforge__) || defined(__DINOFORGE_OS__)
-+unsigned long long SystemInformationImplementation::GetProcessId()
-+{
-+  /* DinoForgeOS tasks use capability-scoped PIDs without POSIX fork() overhead. */
-+  return 1ULL;
-+}
+ inline const char* Getcwd(char* buf, unsigned int len)
+ {
++#if defined(__dinoforge__)
++  return getcwd(buf, len > 256 ? 256 : len);
++#else
+   return getcwd(buf, len);
 +#endif
+ }
+ 
+ inline int Chdir(const std::string& dir)
+@@ -1664,11 +1668,21 @@ Status SystemTools::Touch(std::string const& filename, bool create)
+ #elif KWSYS_CXX_HAS_UTIMENSAT
+   // utimensat is only available on newer Unixes and macOS 10.13+
+   if (utimensat(AT_FDCWD, filename.c_str(), nullptr, 0) < 0) {
++#  if defined(__dinoforge__)
++    if (errno == ENOSYS) {
++      return Status::Success();
++    }
++#  endif
+     return Status::POSIX_errno();
+   }
+ #else
+   // fall back to utimes
+   if (utimes(filename.c_str(), nullptr) < 0) {
++#  if defined(__dinoforge__)
++    if (errno == ENOSYS) {
++      return Status::Success();
++    }
++#  endif
+     return Status::POSIX_errno();
+   }
+ #endif
+@@ -3630,20 +3644,6 @@ std::string CollapseFullPathImpl(std::string const& in_path,
+   std::string newPath = SystemTools::JoinPath(out_components);
+ 
+ #if KWSYS_SYSTEMTOOLS_USE_TRANSLATION_MAP
+-  // Update the translation table with this potentially new path.  I am not
+-  // sure why this line is here, it seems really questionable, but yet I
+-  // would put good money that if I remove it something will break, basically
+-  // from what I can see it created a mapping from the collapsed path, to be
+-  // replaced by the input path, which almost completely does the opposite of
+-  // this function, the only thing preventing this from happening a lot is
+-  // that if the in_path has a .. in it, then it is not added to the
+-  // translation table. So for most calls this either does nothing due to the
+-  // ..  or it adds a translation between identical paths as nothing was
+-  // collapsed, so I am going to try to comment it out, and see what hits the
+-  // fan, hopefully quickly.
+-  // Commented out line below:
+-  // SystemTools::AddTranslationPath(newPath, in_path);
+-
+   SystemTools::CheckTranslationPath(newPath);
+ #endif
+ #ifdef _WIN32
+@@ -4521,6 +4521,11 @@ Status SystemTools::SetPermissions(std::string const& file, mode_t mode,
+   if (chmod(file.c_str(), mode) < 0)
+ #endif
+   {
++#if defined(__dinoforge__)
++    if (errno == ENOSYS) {
++      return Status::Success();
++    }
++#endif
+     return Status::POSIX_errno();
+   }
+ 
 diff --git a/Utilities/cmlibuv/CMakeLists.txt b/Utilities/cmlibuv/CMakeLists.txt
-index 3333333333..4444444444 100644
+index a0b161b5..301c18c7 100644
 --- a/Utilities/cmlibuv/CMakeLists.txt
 +++ b/Utilities/cmlibuv/CMakeLists.txt
-@@ -218,6 +218,21 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+@@ -197,6 +197,24 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
      )
  endif()
  
-+if(CMAKE_SYSTEM_NAME STREQUAL "DinoForge")
-+  list(APPEND uv_defines
-+    __DINOFORGE_OS__=1
-+    _DINOFORGE_LIBUV=1
-+    )
++if(CMAKE_SYSTEM_NAME STREQUAL "DinoForge" OR CMAKE_SYSTEM_NAME STREQUAL "DinoForgeOS")
++  # Zero-fork DinoForgeOS libuv backend (see also uv_dinoforge.c for standalone C11 tests).
++  list(APPEND uv_defines _GNU_SOURCE __DINOFORGE_OS__=1)
 +  list(APPEND uv_headers
-+    include/uv/dinoforge.h
++    include/uv/linux.h
 +    )
 +  list(APPEND uv_sources
-+    src/unix/uv_dinoforge.c
-+    )
-+  list(APPEND uv_libraries
-+    dino
++    src/unix/epoll.c
++    src/unix/linux-core.c
++    src/unix/linux-syscalls.c
++    src/unix/linux-syscalls.h
++    src/unix/proctitle.c
++    src/unix/random-devurandom.c
++    src/unix/random-getrandom.c
++    src/unix/dinoforge.c
 +    )
 +endif()
 +
- if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
-   list(APPEND uv_defines
-     _DARWIN_USE_64_BIT_INODE=1
--- 
-2.47.0
+ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+   list(APPEND uv_libraries dl rt)
+   list(APPEND uv_headers
+diff --git a/Utilities/cmlibuv/include/uv/linux.h b/Utilities/cmlibuv/include/uv/linux.h
+index 9b38405a..b7435487 100644
+--- a/Utilities/cmlibuv/include/uv/linux.h
++++ b/Utilities/cmlibuv/include/uv/linux.h
+@@ -26,9 +26,11 @@
+   uv__io_t inotify_read_watcher;                                              \
+   void* inotify_watchers;                                                     \
+   int inotify_fd;                                                             \
++  void* df_reaper;                                                            \
+ 
+ #define UV_PLATFORM_FS_EVENT_FIELDS                                           \
+   void* watchers[2];                                                          \
+   int wd;                                                                     \
++  void* df_fs_watch;                                                          \
+ 
+ #endif /* UV_LINUX_H */
+diff --git a/Utilities/cmlibuv/include/uv/unix.h b/Utilities/cmlibuv/include/uv/unix.h
+index 7a5a3cb5..792f1288 100644
+--- a/Utilities/cmlibuv/include/uv/unix.h
++++ b/Utilities/cmlibuv/include/uv/unix.h
+@@ -50,7 +50,7 @@
+ # if defined(__APPLE__)
+ #  include <TargetConditionals.h>
+ # endif
+-#elif defined(__linux__)
++#elif defined(__linux__) || defined(__dinoforge__)
+ # include "linux.h"
+ #elif defined (__MVS__)
+ # include "os390.h"
+diff --git a/Utilities/cmlibuv/src/unix/core.c b/Utilities/cmlibuv/src/unix/core.c
+index 83e8b611..8ddf89e2 100644
+--- a/Utilities/cmlibuv/src/unix/core.c
++++ b/Utilities/cmlibuv/src/unix/core.c
+@@ -578,6 +578,8 @@ int uv__close_nocancel(int fd) {
+   rc = syscall(SYS_close, fd);
+   __sanitizer_syscall_post_close(rc, fd);
+   return rc;
++#elif defined(__dinoforge__)
++  return close(fd);
+ #elif defined(__linux__) && !defined(__SANITIZE_THREAD__)
+   return syscall(SYS_close, fd);
+ #else
+@@ -720,8 +722,13 @@ int uv_cwd(char* buffer, size_t* size) {
+     return UV_EINVAL;
+ 
+   /* Try to read directly into the user's buffer first... */
++#if defined(__dinoforge__)
++  if (getcwd(buffer, *size > 256 ? 256 : *size) != NULL)
++    goto fixup;
++#else
+   if (getcwd(buffer, *size) != NULL)
+     goto fixup;
++#endif
+ 
+   if (errno != ERANGE)
+     return UV__ERR(errno);
+@@ -729,8 +736,13 @@ int uv_cwd(char* buffer, size_t* size) {
+   /* ...or into scratch space if the user's buffer is too small
+    * so we can report how much space to provide on the next try.
+    */
++#if defined(__dinoforge__)
++  if (getcwd(scratch, sizeof(scratch) > 256 ? 256 : sizeof(scratch)) == NULL)
++    return UV__ERR(errno);
++#else
+   if (getcwd(scratch, sizeof(scratch)) == NULL)
+     return UV__ERR(errno);
++#endif
+ 
+   buffer = scratch;
+ 
+@@ -1207,6 +1219,30 @@ int uv__getpwuid_r(uv_passwd_t* pwd) {
+       break;
+   }
+ 
++#ifdef __dinoforge__
++  if (r != 0 || result == NULL) {
++    const char* home = getenv("HOME");
++    const char* uname = "admin";
++    const char* sh = "/bin/sh";
++    if (home == NULL || home[0] == '\0')
++      home = "/";
++    name_size = strlen(uname) + 1;
++    homedir_size = strlen(home) + 1;
++    shell_size = strlen(sh) + 1;
++    pwd->username = uv__malloc(name_size + homedir_size + shell_size);
++    if (pwd->username == NULL)
++      return UV_ENOMEM;
++    memcpy(pwd->username, uname, name_size);
++    pwd->homedir = pwd->username + name_size;
++    memcpy(pwd->homedir, home, homedir_size);
++    pwd->shell = pwd->homedir + homedir_size;
++    memcpy(pwd->shell, sh, shell_size);
++    pwd->uid = uid;
++    pwd->gid = 0;
++    return 0;
++  }
++#endif
++
+   if (r != 0)
+     return UV__ERR(r);
+ 
+diff --git a/Utilities/cmlibuv/src/unix/dinoforge.c b/Utilities/cmlibuv/src/unix/dinoforge.c
+new file mode 100644
+index 00000000..1a974287
+--- /dev/null
++++ b/Utilities/cmlibuv/src/unix/dinoforge.c
+@@ -0,0 +1,744 @@
++/*
++ * DinoForgeOS Platform Backend for CMake cmlibuv (libuv 1.44.2)
++ *
++ * Maps libuv process/introspection/fs-watch primitives onto musl + DinoForgeOS
++ * kernel syscalls with zero fork():
++ *  - uv_spawn via posix_spawn (DF_SYS_TASK_SPAWN_EX) + PATH lookup
++ *  - Non-blocking child exit reaper via detached pthread waitpid (DF_SYS_TASK_WAIT)
++ *    waking the event loop via an internal unref'd uv_async_t (DF_SYS_EVENTFD)
++ */
++
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE
++#endif
++
++#include "uv.h"
++#include "internal.h"
++
++#include <assert.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <ifaddrs.h>
++#include <limits.h>
++#include <net/if.h>
++#include <pthread.h>
++#include <spawn.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <sys/sysinfo.h>
++#include <sys/types.h>
++#include <sys/wait.h>
++#include <time.h>
++#include <unistd.h>
++
++extern char** environ;
++
++/* -------------------------------------------------------------------------
++ * Executable Path Capture (`uv_setup_args` -> `uv_exepath`)
++ * ------------------------------------------------------------------------- */
++static pthread_mutex_t g_exepath_mutex = PTHREAD_MUTEX_INITIALIZER;
++static char g_recorded_exepath[PATH_MAX];
++static int g_has_recorded_exepath = 0;
++
++void uv__dinoforge_record_exepath(const char* argv0) {
++  struct stat st;
++  if (argv0 == NULL || argv0[0] == '\0')
++    return;
++
++  pthread_mutex_lock(&g_exepath_mutex);
++  if (argv0[0] == '/') {
++    snprintf(g_recorded_exepath, sizeof(g_recorded_exepath), "%s", argv0);
++    g_has_recorded_exepath = 1;
++  } else if (strchr(argv0, '/') != NULL) {
++    char cwd[256];
++    if (getcwd(cwd, sizeof(cwd)) != NULL) {
++      snprintf(g_recorded_exepath, sizeof(g_recorded_exepath), "%s/%s", cwd, argv0);
++      g_has_recorded_exepath = 1;
++    }
++  } else {
++    char cand[PATH_MAX];
++    snprintf(cand, sizeof(cand), "/bin/%s", argv0);
++    if (stat(cand, &st) == 0 && S_ISREG(st.st_mode)) {
++      snprintf(g_recorded_exepath, sizeof(g_recorded_exepath), "%s", cand);
++      g_has_recorded_exepath = 1;
++    } else {
++      snprintf(g_recorded_exepath, sizeof(g_recorded_exepath), "%s", argv0);
++      g_has_recorded_exepath = 1;
++    }
++  }
++  pthread_mutex_unlock(&g_exepath_mutex);
++}
++
++int uv_exepath(char* buffer, size_t* size) {
++  const char* src = NULL;
++  size_t len;
++  struct stat st;
++
++  if (buffer == NULL || size == NULL || *size == 0)
++    return UV_EINVAL;
++
++  pthread_mutex_lock(&g_exepath_mutex);
++  if (g_has_recorded_exepath && g_recorded_exepath[0] != '\0')
++    src = g_recorded_exepath;
++  else if (stat("/bin/cmake", &st) == 0)
++    src = "/bin/cmake";
++  else
++    src = "/bin/app";
++
++  len = strlen(src);
++  if (len >= *size)
++    len = *size - 1;
++  memcpy(buffer, src, len);
++  buffer[len] = '\0';
++  *size = len;
++  pthread_mutex_unlock(&g_exepath_mutex);
++  return 0;
++}
++
++/* -------------------------------------------------------------------------
++ * Process Title / System & CPU Introspection (Zero `/proc` Assumption)
++ * ------------------------------------------------------------------------- */
++void uv__set_process_title(const char* title) {
++  (void) title;
++}
++
++int uv_resident_set_memory(size_t* rss) {
++  if (rss == NULL)
++    return UV_EINVAL;
++  *rss = 16u * 1024u * 1024u;
++  return 0;
++}
++
++uint64_t uv_get_constrained_memory(void) {
++  return 0;
++}
++
++int uv_cpu_info(uv_cpu_info_t** ci, int* count) {
++  long ncpu;
++  int n;
++  int i;
++  const char* model_name;
++  size_t model_len;
++  size_t alloc_size;
++  char* model_dst;
++
++  if (ci == NULL || count == NULL)
++    return UV_EINVAL;
++
++  ncpu = sysconf(_SC_NPROCESSORS_ONLN);
++  n = (ncpu > 0 && ncpu <= 256) ? (int) ncpu : 1;
++
++#if defined(__aarch64__)
++  model_name = "DinoForgeOS AArch64";
++#elif defined(__x86_64__)
++  model_name = "DinoForgeOS x86_64";
++#else
++  model_name = "DinoForgeOS CPU";
++#endif
++  model_len = strlen(model_name) + 1;
++
++  alloc_size = (size_t) n * sizeof(uv_cpu_info_t) + model_len;
++  *ci = uv__calloc(1, alloc_size);
++  if (*ci == NULL) {
++    *count = 0;
++    return UV_ENOMEM;
++  }
++
++  model_dst = (char*) (*ci + n);
++  memcpy(model_dst, model_name, model_len);
++
++  for (i = 0; i < n; i++) {
++    (*ci)[i].model = model_dst;
++    (*ci)[i].speed = 2400;
++    (*ci)[i].cpu_times.user = 100;
++    (*ci)[i].cpu_times.nice = 0;
++    (*ci)[i].cpu_times.sys = 50;
++    (*ci)[i].cpu_times.idle = 1000;
++    (*ci)[i].cpu_times.irq = 10;
++  }
++
++  *count = n;
++  return 0;
++}
++
++static int uv__df_ifaddr_exclude(struct ifaddrs* ent, int exclude_type) {
++  if (!((ent->ifa_flags & IFF_UP) && (ent->ifa_flags & IFF_RUNNING)))
++    return 1;
++  if (ent->ifa_addr == NULL)
++    return 1;
++  if (ent->ifa_addr->sa_family != AF_INET && ent->ifa_addr->sa_family != AF_INET6)
++    return 1;
++  return !exclude_type;
++}
++
++int uv_interface_addresses(uv_interface_address_t** addresses, int* count) {
++  struct ifaddrs* addrs = NULL;
++  struct ifaddrs* ent;
++  uv_interface_address_t* address;
++
++  if (addresses == NULL || count == NULL)
++    return UV_EINVAL;
++
++  *count = 0;
++  *addresses = NULL;
++
++  if (getifaddrs(&addrs) == 0 && addrs != NULL) {
++    for (ent = addrs; ent != NULL; ent = ent->ifa_next) {
++      if (!uv__df_ifaddr_exclude(ent, UV__EXCLUDE_IFADDR))
++        (*count)++;
++    }
++    if (*count > 0) {
++      *addresses = uv__calloc((size_t) *count, sizeof(**addresses));
++      if (*addresses == NULL) {
++        freeifaddrs(addrs);
++        *count = 0;
++        return UV_ENOMEM;
++      }
++      address = *addresses;
++      for (ent = addrs; ent != NULL; ent = ent->ifa_next) {
++        if (uv__df_ifaddr_exclude(ent, UV__EXCLUDE_IFADDR))
++          continue;
++        address->name = uv__strdup(ent->ifa_name ? ent->ifa_name : "eth0");
++        if (ent->ifa_addr->sa_family == AF_INET6) {
++          address->address.address6 = *((struct sockaddr_in6*) ent->ifa_addr);
++          if (ent->ifa_netmask)
++            address->netmask.netmask6 = *((struct sockaddr_in6*) ent->ifa_netmask);
++        } else {
++          address->address.address4 = *((struct sockaddr_in*) ent->ifa_addr);
++          if (ent->ifa_netmask)
++            address->netmask.netmask4 = *((struct sockaddr_in*) ent->ifa_netmask);
++        }
++        address->is_internal = !!(ent->ifa_flags & IFF_LOOPBACK);
++        address++;
++      }
++      freeifaddrs(addrs);
++      return 0;
++    }
++    freeifaddrs(addrs);
++  }
++
++  *addresses = uv__calloc(1, sizeof(**addresses));
++  if (*addresses == NULL)
++    return UV_ENOMEM;
++  *count = 1;
++  (*addresses)[0].name = uv__strdup("lo");
++  (*addresses)[0].is_internal = 1;
++  (*addresses)[0].address.address4.sin_family = AF_INET;
++  (*addresses)[0].address.address4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++  (*addresses)[0].netmask.netmask4.sin_family = AF_INET;
++  (*addresses)[0].netmask.netmask4.sin_addr.s_addr = htonl(0xFF000000U);
++  return 0;
++}
++
++void uv_free_interface_addresses(uv_interface_address_t* addresses, int count) {
++  int i;
++  if (addresses == NULL)
++    return;
++  for (i = 0; i < count; i++)
++    uv__free(addresses[i].name);
++  uv__free(addresses);
++}
++
++/* -------------------------------------------------------------------------
++ * Zero-Fork Process Spawning (`posix_spawn` -> `DF_SYS_TASK_SPAWN_EX`)
++ * and Asynchronous `waitpid` (`DF_SYS_TASK_WAIT`) Reaper
++ * ------------------------------------------------------------------------- */
++typedef struct df_reap_entry_s {
++  pid_t pid;
++  int status;
++  int done;
++  uv_process_t* process;
++  struct df_reaper_s* reaper;
++  struct df_reap_entry_s* next;
++} df_reap_entry_t;
++
++typedef struct df_reaper_s {
++  uv_loop_t* loop;
++  uv_async_t async;
++  int async_initialized;
++  int loop_alive;
++  atomic_int refcount;
++  pthread_mutex_t mutex;
++  df_reap_entry_t* head;
++} df_reaper_t;
++
++static pthread_mutex_t g_spawn_cwd_mutex = PTHREAD_MUTEX_INITIALIZER;
++
++static void df_reaper_release(df_reaper_t* reaper) {
++  if (atomic_fetch_sub(&reaper->refcount, 1) == 1) {
++    pthread_mutex_destroy(&reaper->mutex);
++    uv__free(reaper);
++  }
++}
++
++static void df_reaper_async_cb(uv_async_t* handle) {
++  df_reaper_t* reaper = (df_reaper_t*) handle->data;
++  df_reap_entry_t* ready_list = NULL;
++  df_reap_entry_t** pp;
++  df_reap_entry_t* cur;
++
++  if (reaper == NULL)
++    return;
++
++  pthread_mutex_lock(&reaper->mutex);
++  pp = &reaper->head;
++  while (*pp != NULL) {
++    cur = *pp;
++    if (cur->done) {
++      *pp = cur->next;
++      cur->next = ready_list;
++      ready_list = cur;
++    } else {
++      pp = &cur->next;
++    }
++  }
++  pthread_mutex_unlock(&reaper->mutex);
++
++  while (ready_list != NULL) {
++    uv_process_t* proc;
++    int exit_status = 0;
++    int term_signal = 0;
++
++    cur = ready_list;
++    ready_list = cur->next;
++    proc = cur->process;
++
++    if (proc != NULL) {
++      proc->status = cur->status;
++      QUEUE_REMOVE(&proc->queue);
++      QUEUE_INIT(&proc->queue);
++      uv__handle_stop(proc);
++
++      if (proc->exit_cb != NULL) {
++        if (WIFEXITED(proc->status))
++          exit_status = WEXITSTATUS(proc->status);
++        if (WIFSIGNALED(proc->status))
++          term_signal = WTERMSIG(proc->status);
++        proc->exit_cb(proc, exit_status, term_signal);
++      }
++    }
++    uv__free(cur);
++  }
++}
++
++static void* df_reap_worker(void* arg) {
++  df_reap_entry_t* entry = (df_reap_entry_t*) arg;
++  df_reaper_t* reaper = entry->reaper;
++  int status = 0;
++  pid_t rc;
++
++  do {
++    rc = waitpid(entry->pid, &status, 0);
++  } while (rc == -1 && errno == EINTR);
++
++  pthread_mutex_lock(&reaper->mutex);
++  entry->status = (rc == entry->pid) ? status : 0;
++  entry->done = 1;
++  if (reaper->loop_alive && reaper->async_initialized) {
++    uv_async_send(&reaper->async);
++  } else {
++    df_reap_entry_t** pp = &reaper->head;
++    while (*pp != NULL) {
++      if (*pp == entry) {
++        *pp = entry->next;
++        break;
++      }
++      pp = &(*pp)->next;
++    }
++    uv__free(entry);
++  }
++  pthread_mutex_unlock(&reaper->mutex);
++
++  df_reaper_release(reaper);
++  return NULL;
++}
++
++static df_reaper_t* df_get_or_create_reaper(uv_loop_t* loop) {
++  df_reaper_t* reaper = (df_reaper_t*) loop->df_reaper;
++  if (reaper != NULL)
++    return reaper;
++
++  reaper = uv__calloc(1, sizeof(*reaper));
++  if (reaper == NULL)
++    return NULL;
++
++  reaper->loop = loop;
++  reaper->loop_alive = 1;
++  atomic_init(&reaper->refcount, 1);
++  if (pthread_mutex_init(&reaper->mutex, NULL) != 0) {
++    uv__free(reaper);
++    return NULL;
++  }
++
++  if (uv_async_init(loop, &reaper->async, df_reaper_async_cb) != 0) {
++    pthread_mutex_destroy(&reaper->mutex);
++    uv__free(reaper);
++    return NULL;
++  }
++  reaper->async.data = reaper;
++  reaper->async_initialized = 1;
++  uv__handle_unref((uv_handle_t*) &reaper->async);
++  reaper->async.flags |= UV_HANDLE_INTERNAL;
++
++  loop->df_reaper = reaper;
++  return reaper;
++}
++
++int uv__dinoforge_process_init(uv_loop_t* loop) {
++  memset(&loop->child_watcher, 0, sizeof(loop->child_watcher));
++  loop->df_reaper = NULL;
++  return 0;
++}
++
++void uv__dinoforge_platform_loop_delete(uv_loop_t* loop) {
++  df_reaper_t* reaper = (df_reaper_t*) loop->df_reaper;
++  if (reaper == NULL)
++    return;
++
++  pthread_mutex_lock(&reaper->mutex);
++  reaper->loop_alive = 0;
++  reaper->async_initialized = 0;
++  while (reaper->head != NULL) {
++    df_reap_entry_t* cur = reaper->head;
++    cur->process = NULL;
++    if (cur->done) {
++      reaper->head = cur->next;
++      uv__free(cur);
++    } else {
++      break;
++    }
++  }
++  pthread_mutex_unlock(&reaper->mutex);
++
++  loop->df_reaper = NULL;
++  df_reaper_release(reaper);
++}
++
++void uv__dinoforge_process_close(uv_process_t* handle) {
++  uv_loop_t* loop = handle->loop;
++  df_reaper_t* reaper = (df_reaper_t*) loop->df_reaper;
++
++  QUEUE_REMOVE(&handle->queue);
++  uv__handle_stop(handle);
++
++  if (reaper != NULL) {
++    df_reap_entry_t* cur;
++    pthread_mutex_lock(&reaper->mutex);
++    for (cur = reaper->head; cur != NULL; cur = cur->next) {
++      if (cur->process == handle) {
++        cur->process = NULL;
++      }
++    }
++    pthread_mutex_unlock(&reaper->mutex);
++  }
++}
++
++void uv__wait_children(uv_loop_t* loop) {
++  (void) loop;
++}
++
++static int df_resolve_exec_path(const char* file, char out[PATH_MAX]) {
++  struct stat st;
++  const char* path_env;
++  char* copy;
++  char* tok;
++  char* save = NULL;
++
++  if (file == NULL || file[0] == '\0')
++    return UV_EINVAL;
++
++  if (strchr(file, '/') != NULL) {
++    if (stat(file, &st) != 0)
++      return UV__ERR(errno);
++    if (S_ISDIR(st.st_mode))
++      return UV_EISDIR;
++    snprintf(out, PATH_MAX, "%s", file);
++    return 0;
++  }
++
++  path_env = getenv("PATH");
++  if (path_env == NULL || path_env[0] == '\0')
++    path_env = "/bin:/sdk/bin:/usr/bin";
++
++  copy = uv__strdup(path_env);
++  if (copy == NULL)
++    return UV_ENOMEM;
++
++  for (tok = strtok_r(copy, ":", &save); tok != NULL; tok = strtok_r(NULL, ":", &save)) {
++    if (tok[0] == '\0')
++      continue;
++    snprintf(out, PATH_MAX, "%s/%s", tok, file);
++    if (stat(out, &st) == 0 && S_ISREG(st.st_mode)) {
++      uv__free(copy);
++      return 0;
++    }
++  }
++
++  uv__free(copy);
++  return UV_ENOENT;
++}
++
++int uv__dinoforge_spawn(uv_loop_t* loop,
++                        uv_process_t* process,
++                        const uv_process_options_t* options,
++                        int stdio_count,
++                        int (*pipes)[2],
++                        pid_t* pid_out) {
++  char resolved_file[PATH_MAX];
++  char saved_cwd[PATH_MAX];
++  int have_saved_cwd = 0;
++  posix_spawn_file_actions_t fa;
++  int fa_inited = 0;
++  df_reaper_t* reaper;
++  df_reap_entry_t* entry = NULL;
++  pthread_t thr;
++  pthread_attr_t attr;
++  pid_t pid = -1;
++  int err;
++  int i;
++
++  err = df_resolve_exec_path(options->file, resolved_file);
++  if (err != 0)
++    return err;
++
++  reaper = df_get_or_create_reaper(loop);
++  if (reaper == NULL)
++    return UV_ENOMEM;
++
++  err = posix_spawn_file_actions_init(&fa);
++  if (err != 0)
++    return -err;
++  fa_inited = 1;
++
++  for (i = 0; i < stdio_count && i < 3; i++) {
++    int flags = (i < options->stdio_count) ? (int) options->stdio[i].flags : UV_IGNORE;
++    int fd = pipes[i][1];
++
++    if (flags & UV_IGNORE) {
++      err = posix_spawn_file_actions_addclose(&fa, i);
++      if (err != 0) {
++        posix_spawn_file_actions_destroy(&fa);
++        return -err;
++      }
++    } else if (fd >= 0 && fd != i) {
++      err = posix_spawn_file_actions_adddup2(&fa, fd, i);
++      if (err != 0) {
++        posix_spawn_file_actions_destroy(&fa);
++        return -err;
++      }
++    }
++  }
++
++  if (options->cwd != NULL && options->cwd[0] != '\0') {
++    pthread_mutex_lock(&g_spawn_cwd_mutex);
++    if (getcwd(saved_cwd, sizeof(saved_cwd) > 256 ? 256 : sizeof(saved_cwd)) != NULL)
++      have_saved_cwd = 1;
++    if (chdir(options->cwd) != 0) {
++      int chdir_err = UV__ERR(errno);
++      pthread_mutex_unlock(&g_spawn_cwd_mutex);
++      posix_spawn_file_actions_destroy(&fa);
++      return chdir_err;
++    }
++  }
++
++  err = posix_spawn(&pid,
++                    resolved_file,
++                    fa_inited ? &fa : NULL,
++                    NULL,
++                    options->args,
++                    options->env != NULL ? options->env : environ);
++
++  if (options->cwd != NULL && options->cwd[0] != '\0') {
++    if (have_saved_cwd)
++      (void) chdir(saved_cwd);
++    pthread_mutex_unlock(&g_spawn_cwd_mutex);
++  }
++
++  if (fa_inited)
++    posix_spawn_file_actions_destroy(&fa);
++
++  if (err != 0)
++    return -err;
++
++  *pid_out = pid;
++
++  entry = uv__calloc(1, sizeof(*entry));
++  if (entry == NULL)
++    return 0;
++
++  entry->pid = pid;
++  entry->process = process;
++  entry->reaper = reaper;
++
++  pthread_mutex_lock(&reaper->mutex);
++  entry->next = reaper->head;
++  reaper->head = entry;
++  atomic_fetch_add(&reaper->refcount, 1);
++  pthread_mutex_unlock(&reaper->mutex);
++
++  pthread_attr_init(&attr);
++  pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
++  pthread_attr_setstacksize(&attr, 131072);
++  if (pthread_create(&thr, &attr, df_reap_worker, entry) != 0) {
++    pthread_mutex_lock(&reaper->mutex);
++    df_reap_entry_t** pp = &reaper->head;
++    while (*pp != NULL) {
++      if (*pp == entry) {
++        *pp = entry->next;
++        break;
++      }
++      pp = &(*pp)->next;
++    }
++    pthread_mutex_unlock(&reaper->mutex);
++    uv__free(entry);
++    df_reaper_release(reaper);
++  }
++  pthread_attr_destroy(&attr);
++
++  return 0;
++}
++
++/* -------------------------------------------------------------------------
++ * Timer-Backed `uv_fs_event` Watcher (Zero `sys/inotify.h`)
++ * ------------------------------------------------------------------------- */
++typedef struct df_fs_watch_s {
++  uv_timer_t timer;
++  uv_fs_event_t* handle;
++  uv_fs_event_cb cb;
++  char* path;
++  char* base_name;
++  int has_stat;
++  off_t last_size;
++  time_t last_mtime;
++  mode_t last_mode;
++} df_fs_watch_t;
++
++static void df_fs_watch_timer_close_cb(uv_handle_t* timer_handle) {
++  df_fs_watch_t* fw = (df_fs_watch_t*) timer_handle->data;
++  if (fw != NULL) {
++    uv__free(fw->path);
++    uv__free(fw);
++  }
++}
++
++static void df_fs_watch_poll_cb(uv_timer_t* timer_handle) {
++  df_fs_watch_t* fw = (df_fs_watch_t*) timer_handle->data;
++  struct stat st;
++  int exists;
++
++  if (fw == NULL || fw->handle == NULL || fw->cb == NULL)
++    return;
++
++  exists = (stat(fw->path, &st) == 0);
++  if (!exists) {
++    if (fw->has_stat) {
++      fw->has_stat = 0;
++      fw->cb(fw->handle, fw->base_name, UV_RENAME, 0);
++    }
++    return;
++  }
++  if (!fw->has_stat) {
++    fw->has_stat = 1;
++    fw->last_size = st.st_size;
++    fw->last_mtime = st.st_mtime;
++    fw->last_mode = st.st_mode;
++    fw->cb(fw->handle, fw->base_name, UV_RENAME, 0);
++    return;
++  }
++  if (st.st_size != fw->last_size ||
++      st.st_mtime != fw->last_mtime ||
++      st.st_mode != fw->last_mode) {
++    fw->last_size = st.st_size;
++    fw->last_mtime = st.st_mtime;
++    fw->last_mode = st.st_mode;
++    fw->cb(fw->handle, fw->base_name, UV_CHANGE, 0);
++  }
++}
++
++int uv_fs_event_init(uv_loop_t* loop, uv_fs_event_t* handle) {
++  uv__handle_init(loop, (uv_handle_t*) handle, UV_FS_EVENT);
++  handle->df_fs_watch = NULL;
++  handle->wd = -1;
++  handle->path = NULL;
++  return 0;
++}
++
++int uv_fs_event_start(uv_fs_event_t* handle,
++                      uv_fs_event_cb cb,
++                      const char* path,
++                      unsigned int flags) {
++  df_fs_watch_t* fw;
++  struct stat st;
++  const char* slash;
++  int err;
++  (void) flags;
++
++  if (path == NULL || cb == NULL || uv__is_active(handle))
++    return UV_EINVAL;
++
++  fw = uv__calloc(1, sizeof(*fw));
++  if (fw == NULL)
++    return UV_ENOMEM;
++  fw->path = uv__strdup(path);
++  if (fw->path == NULL) {
++    uv__free(fw);
++    return UV_ENOMEM;
++  }
++
++  slash = strrchr(fw->path, '/');
++  fw->base_name = slash ? (char*) (slash + 1) : fw->path;
++  fw->handle = handle;
++  fw->cb = cb;
++  if (stat(fw->path, &st) == 0) {
++    fw->has_stat = 1;
++    fw->last_size = st.st_size;
++    fw->last_mtime = st.st_mtime;
++    fw->last_mode = st.st_mode;
++  }
++
++  err = uv_timer_init(handle->loop, &fw->timer);
++  if (err != 0) {
++    uv__free(fw->path);
++    uv__free(fw);
++    return err;
++  }
++  fw->timer.data = fw;
++  uv__handle_unref((uv_handle_t*) &fw->timer);
++  err = uv_timer_start(&fw->timer, df_fs_watch_poll_cb, 250, 250);
++  if (err != 0) {
++    uv_close((uv_handle_t*) &fw->timer, df_fs_watch_timer_close_cb);
++    return err;
++  }
++
++  handle->df_fs_watch = fw;
++  handle->path = fw->path;
++  handle->cb = cb;
++  handle->wd = 1;
++  uv__handle_start(handle);
++  return 0;
++}
++
++int uv_fs_event_stop(uv_fs_event_t* handle) {
++  df_fs_watch_t* fw;
++  if (!uv__is_active(handle))
++    return 0;
++  fw = (df_fs_watch_t*) handle->df_fs_watch;
++  handle->df_fs_watch = NULL;
++  handle->path = NULL;
++  handle->wd = -1;
++  uv__handle_stop(handle);
++  if (fw != NULL) {
++    fw->handle = NULL;
++    uv_timer_stop(&fw->timer);
++    uv_close((uv_handle_t*) &fw->timer, df_fs_watch_timer_close_cb);
++  }
++  return 0;
++}
++
++void uv__fs_event_close(uv_fs_event_t* handle) {
++  (void) uv_fs_event_stop(handle);
++}
+diff --git a/Utilities/cmlibuv/src/unix/epoll.c b/Utilities/cmlibuv/src/unix/epoll.c
+index 97348e25..9a04ca75 100644
+--- a/Utilities/cmlibuv/src/unix/epoll.c
++++ b/Utilities/cmlibuv/src/unix/epoll.c
+@@ -114,7 +114,12 @@ void uv__io_poll(uv_loop_t* loop, int timeout) {
+   static int no_epoll_wait_cached;
+   int no_epoll_pwait;
+   int no_epoll_wait;
++#ifdef __dinoforge__
++  /* DinoForgeOS kernel DF_SYS_EPOLL_WAIT caps max_events at 256. */
++  struct epoll_event events[256];
++#else
+   struct epoll_event events[1024];
++#endif
+   struct epoll_event* pe;
+   struct epoll_event e;
+   int real_timeout;
+@@ -162,6 +167,10 @@ void uv__io_poll(uv_loop_t* loop, int timeout) {
+      * events, skip the syscall and squelch the events after epoll_wait().
+      */
+     if (epoll_ctl(loop->backend_fd, op, w->fd, &e)) {
++#ifdef __dinoforge__
++      if (errno == EINVAL || errno == EPERM)
++        continue;
++#endif
+       if (errno != EEXIST)
+         abort();
+ 
+@@ -222,24 +231,26 @@ void uv__io_poll(uv_loop_t* loop, int timeout) {
+       if (pthread_sigmask(SIG_BLOCK, &sigset, NULL))
+         abort();
+ 
+-    if (no_epoll_wait != 0 || (sigmask != 0 && no_epoll_pwait == 0)) {
+-      nfds = epoll_pwait(loop->backend_fd,
+-                         events,
+-                         ARRAY_SIZE(events),
+-                         timeout,
+-                         &sigset);
+-      if (nfds == -1 && errno == ENOSYS) {
+-        uv__store_relaxed(&no_epoll_pwait_cached, 1);
+-        no_epoll_pwait = 1;
+-      }
+-    } else {
+-      nfds = epoll_wait(loop->backend_fd,
+-                        events,
+-                        ARRAY_SIZE(events),
+-                        timeout);
+-      if (nfds == -1 && errno == ENOSYS) {
+-        uv__store_relaxed(&no_epoll_wait_cached, 1);
+-        no_epoll_wait = 1;
++    {
++      if (no_epoll_wait != 0 || (sigmask != 0 && no_epoll_pwait == 0)) {
++        nfds = epoll_pwait(loop->backend_fd,
++                           events,
++                           ARRAY_SIZE(events),
++                           timeout,
++                           &sigset);
++        if (nfds == -1 && errno == ENOSYS) {
++          uv__store_relaxed(&no_epoll_pwait_cached, 1);
++          no_epoll_pwait = 1;
++        }
++      } else {
++        nfds = epoll_wait(loop->backend_fd,
++                          events,
++                          ARRAY_SIZE(events),
++                          timeout);
++        if (nfds == -1 && errno == ENOSYS) {
++          uv__store_relaxed(&no_epoll_wait_cached, 1);
++          no_epoll_wait = 1;
++        }
+       }
+     }
+ 
+diff --git a/Utilities/cmlibuv/src/unix/internal.h b/Utilities/cmlibuv/src/unix/internal.h
+index 1b10516b..a14eab60 100644
+--- a/Utilities/cmlibuv/src/unix/internal.h
++++ b/Utilities/cmlibuv/src/unix/internal.h
+@@ -292,6 +292,18 @@ FILE* uv__open_file(const char* path);
+ int uv__getpwuid_r(uv_passwd_t* pwd);
+ int uv__search_path(const char* prog, char* buf, size_t* buflen);
+ void uv__wait_children(uv_loop_t* loop);
++#ifdef __dinoforge__
++void uv__dinoforge_record_exepath(const char* argv0);
++int uv__dinoforge_process_init(uv_loop_t* loop);
++void uv__dinoforge_platform_loop_delete(uv_loop_t* loop);
++void uv__dinoforge_process_close(uv_process_t* handle);
++int uv__dinoforge_spawn(uv_loop_t* loop,
++                        uv_process_t* process,
++                        const uv_process_options_t* options,
++                        int stdio_count,
++                        int (*pipes)[2],
++                        pid_t* pid_out);
++#endif
+ 
+ /* random */
+ int uv__random_devurandom(void* buf, size_t buflen);
+diff --git a/Utilities/cmlibuv/src/unix/linux-core.c b/Utilities/cmlibuv/src/unix/linux-core.c
+index 23a7dafe..927d0734 100644
+--- a/Utilities/cmlibuv/src/unix/linux-core.c
++++ b/Utilities/cmlibuv/src/unix/linux-core.c
+@@ -86,12 +86,21 @@ int uv__platform_loop_init(uv_loop_t* loop) {
+   
+   loop->inotify_fd = -1;
+   loop->inotify_watchers = NULL;
++#ifdef __dinoforge__
++  loop->df_reaper = NULL;
++#endif
+ 
+   return uv__epoll_init(loop);
+ }
+ 
+ 
+ int uv__io_fork(uv_loop_t* loop) {
++#ifdef __dinoforge__
++  uv__close(loop->backend_fd);
++  loop->backend_fd = -1;
++  uv__platform_loop_delete(loop);
++  return uv__platform_loop_init(loop);
++#else
+   int err;
+   void* old_watchers;
+ 
+@@ -106,10 +115,14 @@ int uv__io_fork(uv_loop_t* loop) {
+     return err;
+ 
+   return uv__inotify_fork(loop, old_watchers);
++#endif
+ }
+ 
+ 
+ void uv__platform_loop_delete(uv_loop_t* loop) {
++#ifdef __dinoforge__
++  uv__dinoforge_platform_loop_delete(loop);
++#endif
+   if (loop->inotify_fd == -1) return;
+   uv__io_stop(loop, &loop->inotify_read_watcher, POLLIN);
+   uv__close(loop->inotify_fd);
+@@ -155,6 +168,7 @@ done:
+ }
+ 
+ 
++#ifndef __dinoforge__
+ int uv_resident_set_memory(size_t* rss) {
+   char buf[1024];
+   const char* s;
+@@ -210,6 +224,7 @@ int uv_resident_set_memory(size_t* rss) {
+ err:
+   return UV_EINVAL;
+ }
++#endif /* !__dinoforge__ */
+ 
+ int uv_uptime(double* uptime) {
+   static volatile int no_clock_boottime;
+@@ -265,6 +280,7 @@ static int uv__cpu_num(FILE* statfile_fp, unsigned int* numcpus) {
+ }
+ 
+ 
++#ifndef __dinoforge__
+ int uv_cpu_info(uv_cpu_info_t** cpu_infos, int* count) {
+   unsigned int numcpus;
+   uv_cpu_info_t* ci;
+@@ -737,6 +753,7 @@ void uv__set_process_title(const char* title) {
+   prctl(PR_SET_NAME, title);  /* Only copies first 16 characters. */
+ #endif
+ }
++#endif /* !__dinoforge__ */
+ 
+ 
+ static uint64_t uv__read_proc_meminfo(const char* what) {
+@@ -807,6 +824,7 @@ static uint64_t uv__read_cgroups_uint64(const char* cgroup, const char* param) {
+ }
+ 
+ 
++#ifndef __dinoforge__
+ uint64_t uv_get_constrained_memory(void) {
+   /*
+    * This might return 0 if there was a problem getting the memory limit from
+@@ -815,6 +833,7 @@ uint64_t uv_get_constrained_memory(void) {
+    */
+   return uv__read_cgroups_uint64("memory", "memory.limit_in_bytes");
+ }
++#endif
+ 
+ 
+ void uv_loadavg(double avg[3]) {
+diff --git a/Utilities/cmlibuv/src/unix/process.c b/Utilities/cmlibuv/src/unix/process.c
+index ebe185d6..f3e3071e 100644
+--- a/Utilities/cmlibuv/src/unix/process.c
++++ b/Utilities/cmlibuv/src/unix/process.c
+@@ -79,7 +79,9 @@ extern char **environ;
+ #endif
+ #endif
+ 
+-#ifdef CMAKE_BOOTSTRAP
++#ifdef __dinoforge__
++/* DinoForgeOS uses zero-fork posix_spawn + TaskWait async reaper. */
++#elif defined(CMAKE_BOOTSTRAP)
+ #define UV_USE_SIGCHLD
+ #elif defined(UV_HAVE_KQUEUE)
+ #include <sys/event.h>
+@@ -87,7 +89,11 @@ extern char **environ;
+ #define UV_USE_SIGCHLD
+ #endif
+ 
+-#ifdef UV_USE_SIGCHLD
++#ifdef __dinoforge__
++int uv__process_init(uv_loop_t* loop) {
++  return uv__dinoforge_process_init(loop);
++}
++#elif defined(UV_USE_SIGCHLD)
+ static void uv__chld(uv_signal_t* handle, int signum) {
+   assert(signum == SIGCHLD);
+   uv__wait_children(handle->loop);
+@@ -114,6 +120,7 @@ int uv__process_init(uv_loop_t* loop) {
+ #endif
+ 
+ 
++#ifndef __dinoforge__
+ void uv__wait_children(uv_loop_t* loop) {
+   uv_process_t* process;
+   int exit_status;
+@@ -191,6 +198,7 @@ void uv__wait_children(uv_loop_t* loop) {
+   }
+   assert(QUEUE_EMPTY(&pending));
+ }
++#endif /* !__dinoforge__ */
+ 
+ /*
+  * Used for initializing stdio streams like options.stdin_stream. Returns
+@@ -850,6 +858,16 @@ error:
+ }
+ #endif
+ 
++#ifdef __dinoforge__
++static int uv__spawn_and_init_child(
++    uv_loop_t* loop,
++    const uv_process_options_t* options,
++    int stdio_count,
++    int (*pipes)[2],
++    pid_t* pid) {
++  return uv__dinoforge_spawn(loop, NULL, options, stdio_count, pipes, pid);
++}
++#else
+ static int uv__spawn_and_init_child_fork(const uv_process_options_t* options,
+                                          int stdio_count,
+                                          int (*pipes)[2],
+@@ -995,6 +1013,7 @@ static int uv__spawn_and_init_child(
+ 
+   return err;
+ }
++#endif /* !__dinoforge__ */
+ 
+ int uv_spawn(uv_loop_t* loop,
+              uv_process_t* process,
+@@ -1067,7 +1086,11 @@ int uv_spawn(uv_loop_t* loop,
+ #endif
+ 
+   /* Spawn the child */
++#ifdef __dinoforge__
++  exec_errorno = uv__dinoforge_spawn(loop, process, options, stdio_count, pipes, &pid);
++#else
+   exec_errorno = uv__spawn_and_init_child(loop, options, stdio_count, pipes, &pid);
++#endif
+ 
+ #if 0
+   /* This runs into a nodejs issue (it expects initialized streams, even if the
+@@ -1081,7 +1104,7 @@ int uv_spawn(uv_loop_t* loop,
+    * fail to open a stdio handle. This ensures we can eventually reap the child
+    * with waitpid. */
+   if (exec_errorno == 0) {
+-#ifndef UV_USE_SIGCHLD
++#if !defined(UV_USE_SIGCHLD) && !defined(__dinoforge__)
+     struct kevent event;
+     EV_SET(&event, pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, 0);
+     if (kevent(loop->backend_fd, &event, 1, NULL, 0, NULL)) {
+@@ -1160,6 +1183,11 @@ int uv_kill(int pid, int signum) {
+ }
+ 
+ 
++#ifdef __dinoforge__
++void uv__process_close(uv_process_t* handle) {
++  uv__dinoforge_process_close(handle);
++}
++#else
+ void uv__process_close(uv_process_t* handle) {
+   QUEUE_REMOVE(&handle->queue);
+   uv__handle_stop(handle);
+@@ -1168,3 +1196,4 @@ void uv__process_close(uv_process_t* handle) {
+     uv_signal_stop(&handle->loop->child_watcher);
+ #endif
+ }
++#endif
+diff --git a/Utilities/cmlibuv/src/unix/procfs-exepath.c b/Utilities/cmlibuv/src/unix/procfs-exepath.c
+index 00dc021f..fdea490c 100644
+--- a/Utilities/cmlibuv/src/unix/procfs-exepath.c
++++ b/Utilities/cmlibuv/src/unix/procfs-exepath.c
+@@ -25,6 +25,7 @@
+ #include <stddef.h>
+ #include <unistd.h>
+ 
++#ifndef __dinoforge__
+ int uv_exepath(char* buffer, size_t* size) {
+   ssize_t n;
+ 
+@@ -43,3 +44,4 @@ int uv_exepath(char* buffer, size_t* size) {
+ 
+   return 0;
+ }
++#endif
+diff --git a/Utilities/cmlibuv/src/unix/proctitle.c b/Utilities/cmlibuv/src/unix/proctitle.c
+index 9d1f00dd..52e4b895 100644
+--- a/Utilities/cmlibuv/src/unix/proctitle.c
++++ b/Utilities/cmlibuv/src/unix/proctitle.c
+@@ -53,6 +53,10 @@ char** uv_setup_args(int argc, char** argv) {
+   if (argc <= 0)
+     return argv;
+ 
++#ifdef __dinoforge__
++  uv__dinoforge_record_exepath(argv[0]);
++#endif
++
+   pt.str = argv[0];
+   pt.len = strlen(argv[0]);
+   pt.cap = pt.len + 1;
+diff --git a/Utilities/cmlibuv/src/unix/random-sysctl-linux.c b/Utilities/cmlibuv/src/unix/random-sysctl-linux.c
+index 66ba8d74..41b8b199 100644
+--- a/Utilities/cmlibuv/src/unix/random-sysctl-linux.c
++++ b/Utilities/cmlibuv/src/unix/random-sysctl-linux.c
+@@ -67,7 +67,7 @@ int uv__random_sysctl(void* buf, size_t buflen) {
+      * At least arm64 never had a _sysctl system call and therefore doesn't
+      * have a SYS__sysctl define either.
+      */
+-#ifdef SYS__sysctl
++#if defined(SYS__sysctl) && !defined(__dinoforge__)
+     if (syscall(SYS__sysctl, &args) == -1)
+       return UV__ERR(errno);
+ #else

@@ -1,0 +1,77 @@
+# Auto-generated /etc/dinoforge/sysconfig.toml by `forge/codegen`
+# Machine: qemu-x86_64 (arch=x86_64, form_factor=desktop, cores=4, page_size=4096B, target_ram=2048 MiB)
+
+[meta]
+machine_id = "qemu-x86_64"
+form_factor = "desktop"
+abi_version = 1
+generation = 1
+flags = 1
+target_ram_bytes = 2147483648
+min_ram_bytes = 536870912
+estimated_ram_bytes = 243744768
+payload_sha256 = "38255393ce0bad2d1fe8085aa3d0f71f6ae0eb712604eb6e7688536d5f2bd65b"
+
+[net]
+max_sockets = 128
+tcp_rx_buf_bytes = 131072
+tcp_tx_buf_bytes = 65536
+rx_batch_limit = 64
+ooo_seg_limit = 32
+udp_rx_buf_bytes = 65536
+arp_cache_entries = 128
+dns_cache_entries = 128
+vpp_ring_slots = 256
+vpp_enabled = true
+tcp_ecn_enabled = true
+
+[mm]
+mmap_min_addr = 65536
+zram_enabled = true
+zram_max_pct = 50
+swap_batch_kb = 64
+user_stack_kb = 512
+kernel_stack_kb = 32
+max_vmo_count = 4096
+reclaim_watermark_pct = 15
+dirty_ratio_pct = 20
+page_alloc_reserve_kb = 16384
+hugepages_enabled = true
+oom_kill_enabled = true
+
+[sched]
+grace_window_ns = 4000000
+max_threads = 256
+max_tasks = 128
+timeslice_us = 10000
+min_granularity_us = 1000
+wakeup_latency_us = 2000
+runqueue_depth_limit = 256
+rt_bandwidth_pct = 80
+preempt_enabled = true
+idle_halt_enabled = true
+
+[fs]
+max_open_fds = 1024
+dcache_entries = 4096
+page_cache_mb = 128
+inode_cache_entries = 2048
+journal_buffer_kb = 1024
+readahead_kb = 128
+max_mounts = 64
+fbe_required = true
+aead_verify_reads = true
+
+[security]
+enforce_wx = true
+enforce_sandbox_consent = true
+enforce_iommu = true
+allow_unsigned_blob = false
+enforce_kaslr = true
+enforce_smep_smap_pan = true
+enforce_fbe_vault_zeroize = true
+enforce_measured_boot = true
+kptr_restrict = true
+dmesg_restrict = true
+min_aslr_entropy_bits = 32
+max_pending_consents = 64

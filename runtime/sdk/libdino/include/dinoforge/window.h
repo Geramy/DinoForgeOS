@@ -1,4 +1,6 @@
 #pragma once
+#ifndef DF_WINDOW_H_DEFINED
+#define DF_WINDOW_H_DEFINED 1
 /*
  * dinoforge/window.h — Native DinoForgeOS Window Handle Client C11 ABI.
  *
@@ -105,14 +107,51 @@ typedef struct DfWindowPresent {
     uint32_t frame_seq;
 } DfWindowPresent;
 
+/* --- AF_UNIX WindowServer Protocol (/run/loom-compositor.sock) --- */
+#ifndef DF_COMPOSITOR_SOCKET_PATH
+#define DF_COMPOSITOR_SOCKET_PATH "/run/loom-compositor.sock"
+#endif
+#ifndef DF_COMPOSITOR_PROTO_MAGIC
+#define DF_COMPOSITOR_PROTO_MAGIC (0x4446574Eu) /* "DFWN" */
+#endif
+#ifndef DF_WIN_REQ_CREATE
+#define DF_WIN_REQ_CREATE    (1u)
+#define DF_WIN_REQ_CLOSE     (2u)
+#define DF_WIN_REQ_RESIZE    (3u)
+#define DF_WIN_REQ_SET_TITLE (4u)
+#endif
+#ifndef DF_EXTERNAL_TITLE_MAX
+#define DF_EXTERNAL_TITLE_MAX (48u)
+#endif
+
+typedef struct DfWindowCreateReq {
+    uint32_t magic;
+    uint32_t op;
+    uint32_t width;
+    uint32_t height;
+    uint32_t flags;
+    uint32_t window_id;
+    uint32_t title_len;
+    uint8_t  title[DF_EXTERNAL_TITLE_MAX];
+    uint32_t _pad;
+} DfWindowCreateReq;
+
 #if !defined(__cplusplus) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(DfGfxSurfaceBlitAbi) == 40, "DfGfxSurfaceBlitAbi must be 40 bytes");
 _Static_assert(sizeof(DfWindowHandle) == 48,      "DfWindowHandle must be 48 bytes");
 _Static_assert(sizeof(DfWindowEvent) == 32,       "DfWindowEvent must be 32 bytes");
 _Static_assert(sizeof(DfWindowPresent) == 32,     "DfWindowPresent must be 32 bytes");
+_Static_assert(sizeof(DfWindowCreateReq) == 80,   "DfWindowCreateReq must be 80 bytes");
 #endif
 
 /* --- Window Handle Client API --- */
+int       df_window_open(
+    const char* title,
+    uint32_t width,
+    uint32_t height,
+    uint32_t form_factor,
+    DfWindowHandle* out_handle
+);
 int       df_window_create_handle(
     uint32_t width,
     uint32_t height,
@@ -120,6 +159,7 @@ int       df_window_create_handle(
     uint32_t form_factor,
     DfWindowHandle* out_handle
 );
+int       df_window_set_title(const DfWindowHandle* handle, const char* title);
 uint32_t* df_window_map_pixels(const DfWindowHandle* handle);
 int       df_window_unmap_pixels(const DfWindowHandle* handle, uint32_t* pixels);
 int       df_window_present_damage(
@@ -140,3 +180,4 @@ int       df_window_close(DfWindowHandle* handle);
 #ifdef __cplusplus
 }
 #endif
+#endif /* DF_WINDOW_H_DEFINED */

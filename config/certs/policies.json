@@ -1,0 +1,9 @@
+{
+  "policies": {
+    "Certificates": {
+      "Install": [
+        "/etc/dinoforge/pki/root-ca.crt"
+      ]
+    }
+  }
+}

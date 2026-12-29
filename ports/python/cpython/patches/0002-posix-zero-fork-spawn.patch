@@ -1,90 +1,153 @@
 From: DinoForgeOS Engineering <dev@dinoforge.os>
 Subject: [PATCH 2/3] posix/subprocess: route child creation to DinoForgeOS TaskSpawnEx (zero-fork)
 
-Linux Python workloads with large AI tensor heaps pay severe page-table copy and TLB
-shootdown penalties during `fork()` in `subprocess.Popen`. On DinoForgeOS (`sys.platform ==
-"dinoforge"`), this patch binds `os.posix_spawn` / `os.posix_spawnp` directly to the kernel
-`TaskSpawnEx` syscall (`df_task_spawn_ex`) and configures `Lib/subprocess.py` to always take
-the zero-fork `posix_spawn` fast path.
+On DinoForgeOS (`sys.platform == "dinoforge"`), `musl`'s `posix_spawn` lowers directly to
+kernel `DF_SYS_TASK_SPAWN_EX` (`TaskSpawnEx`) without calling `fork()`.
+This patch resolves `PATH` cleanly for `os.posix_spawnp` and routes `Lib/subprocess.py`
+unconditionally through zero-fork `_posix_spawn` (handling `cwd` and isolated FDs)
+without importing `_posixsubprocess` or calling `fork()`.
 
---- a/Modules/posixmodule.c
-+++ b/Modules/posixmodule.c
-@@ -264,6 +264,10 @@ corresponding Unix manual entries for more information on calls.");
- #  include <spawn.h>
- #endif
- 
-+#if defined(__dinoforge__)
-+#  include <dinoforge/task_spawn.h>
-+#endif
-+
- #ifdef HAVE_SYS_WAIT_H
- #include <sys/wait.h>           /* For WNOHANG */
- #endif
-@@ -6685,9 +6689,18 @@ py_posix_spawn(int use_posix_spawnp, PyObject *module, PyObject *path_object,
-     }
- 
-     Py_BEGIN_ALLOW_THREADS
-+#if defined(__dinoforge__)
-+    /* DinoForgeOS zero-fork TaskSpawnEx fast path: avoids parent page-table clone
-+     * so multi-gigabyte Loom VMO tensor heaps incur zero copy-on-write faults. */
-+    err = df_task_spawn_ex(&pid, path->narrow, file_actionsp, attrsp,
-+                           argvlist, envlist,
-+                           use_posix_spawnp ? DF_SPAWN_SEARCH_PATH : 0u);
-+#else
-     err = (use_posix_spawnp ? posix_spawnp : posix_spawn)(
-         &pid, path->narrow, file_actionsp, attrsp, argvlist, envlist
-     );
-+#endif
-     Py_END_ALLOW_THREADS
- 
-     if (err != 0) {
+diff --git a/Lib/subprocess.py b/Lib/subprocess.py
+index 98b98be..379f5fa 100644
 --- a/Lib/subprocess.py
 +++ b/Lib/subprocess.py
-@@ -718,6 +718,12 @@ def _use_posix_spawn():
-     """Check if posix_spawn() can be used for subprocess.
- 
-     subprocess requires a posix_spawn() implementation that properly reports
-     errors to the parent process, & sets error code 127 on exec() failure.
+@@ -101,7 +101,10 @@ if _mswindows:
+                     "CREATE_DEFAULT_ERROR_MODE", "CREATE_BREAKAWAY_FROM_JOB"])
+ else:
+     if _can_fork_exec:
+-        from _posixsubprocess import fork_exec as _fork_exec
++        if sys.platform != "dinoforge":
++            from _posixsubprocess import fork_exec as _fork_exec
++        else:
++            _fork_exec = None
+         # used in methods that are called by __del__
+         class _del_safe:
+             waitpid = os.waitpid
+@@ -713,6 +716,10 @@ def _use_posix_spawn():
+     Prefer an implementation which can use vfork() in some cases for best
+     performance.
      """
-+    if sys.platform == "dinoforge":
-+        # DinoForgeOS TaskSpawnEx natively supports chdir, fd remapping, env,
-+        # and direct error return without ever calling fork().
++    if sys.platform == 'dinoforge':
++        # DinoForgeOS posix_spawn() lowers directly to DF_SYS_TASK_SPAWN_EX without fork().
 +        return True
++
      if _mswindows or not hasattr(os, 'posix_spawn'):
          # os.posix_spawn() is not available
          return False
-@@ -1774,6 +1780,11 @@ class Popen:
-         def _execute_child(self, args, executable, preexec_fn, close_fds,
-                            pass_fds, cwd, env,
-                            startupinfo, creationflags, shell,
-                            p2cread, p2cwrite,
-                            c2pread, c2pwrite,
-                            errread, errwrite,
-                            restore_signals,
-                            gid, gids, uid, umask,
-                            start_new_session, process_group):
-             """Execute program (POSIX version)"""
-@@ -1800,7 +1811,7 @@ class Popen:
+@@ -753,6 +760,7 @@ def _use_posix_spawn():
+ _USE_POSIX_SPAWN = _use_posix_spawn()
+ _USE_VFORK = True
+ _HAVE_POSIX_SPAWN_CLOSEFROM = hasattr(os, 'POSIX_SPAWN_CLOSEFROM')
++_DINOFORGE_SPAWN_CWD_LOCK = threading.Lock() if sys.platform == 'dinoforge' else None
+ 
+ 
+ class Popen:
+@@ -1767,7 +1775,8 @@ class Popen:
+         def _posix_spawn(self, args, executable, env, restore_signals, close_fds,
+                          p2cread, p2cwrite,
+                          c2pread, c2pwrite,
+-                         errread, errwrite):
++                         errread, errwrite,
++                         cwd=None):
+             """Execute program using os.posix_spawn()."""
+             kwargs = {}
+             if restore_signals:
+@@ -1794,13 +1803,23 @@ class Popen:
+                 if fd != -1:
+                     file_actions.append((os.POSIX_SPAWN_DUP2, fd, fd2))
+ 
+-            if close_fds:
++            if close_fds and sys.platform != 'dinoforge':
+                 file_actions.append((os.POSIX_SPAWN_CLOSEFROM, 3))
+ 
+             if file_actions:
+                 kwargs['file_actions'] = file_actions
+ 
+-            self.pid = os.posix_spawn(executable, args, env, **kwargs)
++            spawn_fn = os.posix_spawn if os.path.dirname(executable) else os.posix_spawnp
++            if sys.platform == 'dinoforge' and cwd is not None:
++                with _DINOFORGE_SPAWN_CWD_LOCK:
++                    saved_cwd = os.getcwd()
++                    try:
++                        os.chdir(cwd)
++                        self.pid = spawn_fn(executable, args, env, **kwargs)
++                    finally:
++                        os.chdir(saved_cwd)
++            else:
++                self.pid = spawn_fn(executable, args, env, **kwargs)
+             self._child_created = True
+ 
+             self._close_pipe_fds(p2cread, p2cwrite,
+@@ -1841,6 +1860,16 @@ class Popen:
+ 
+             sys.audit("subprocess.Popen", executable, args, cwd, env)
+ 
++            if sys.platform == 'dinoforge':
++                if preexec_fn is not None:
++                    raise RuntimeError("preexec_fn is not supported on DinoForgeOS (zero-fork)")
++                self._posix_spawn(args, executable, env, restore_signals, close_fds,
++                                  p2cread, p2cwrite,
++                                  c2pread, c2pwrite,
++                                  errread, errwrite,
++                                  cwd=cwd)
++                return
++
              if (_USE_POSIX_SPAWN
                      and os.path.dirname(executable)
                      and preexec_fn is None
--                    and not close_fds
-+                    and (not close_fds or sys.platform == "dinoforge")
-                     and not pass_fds
-                     and cwd is None
-                     and (p2cread == -1 or p2cread > 2)
-@@ -1815,6 +1826,15 @@ class Popen:
-                 self._posix_spawn(args, executable, env, restore_signals,
-                                   p2cread, p2cwrite,
-                                   c2pread, c2pwrite,
-                                   errread, errwrite)
-                 return
-+            if sys.platform == "dinoforge" and preexec_fn is None:
-+                # Always stay on zero-fork TaskSpawnEx even when cwd/pass_fds are set.
-+                self._posix_spawn(args, executable, env, restore_signals,
-+                                  p2cread, p2cwrite,
-+                                  c2pread, c2pwrite,
-+                                  errread, errwrite)
-+                return
+diff --git a/Modules/posixmodule.c b/Modules/posixmodule.c
+index 40d0f86..212fc94 100644
+--- a/Modules/posixmodule.c
++++ b/Modules/posixmodule.c
+@@ -7425,6 +7425,43 @@ py_posix_spawn(int use_posix_spawnp, PyObject *module, path_t *path, PyObject *a
+     }
  
-             orig_executable = executable
+     _Py_BEGIN_SUPPRESS_IPH
++#if defined(__dinoforge__)
++    if (use_posix_spawnp && strchr(path->narrow, '/') == NULL) {
++        const char *path_env = getenv("PATH");
++        if (path_env == NULL || path_env[0] == '\0') {
++            path_env = "/bin:/usr/bin";
++        }
++        char resolved[4096];
++        int found = 0;
++        const char *cur = path_env;
++        while (*cur != '\0') {
++            const char *colon = strchr(cur, ':');
++            size_t dir_len = colon ? (size_t)(colon - cur) : strlen(cur);
++            size_t prog_len = strlen(path->narrow);
++            if (dir_len > 0 && dir_len + 1 + prog_len < sizeof(resolved)) {
++                memcpy(resolved, cur, dir_len);
++                resolved[dir_len] = '/';
++                memcpy(resolved + dir_len + 1, path->narrow, prog_len + 1);
++                struct stat st;
++                if (stat(resolved, &st) == 0 && S_ISREG(st.st_mode)) {
++                    err_code = posix_spawn(&pid, resolved, file_actionsp, attrp, argvlist, envlist);
++                    found = 1;
++                    break;
++                }
++            }
++            if (!colon) {
++                break;
++            }
++            cur = colon + 1;
++        }
++        if (!found) {
++            err_code = ENOENT;
++        }
++    } else {
++        err_code = posix_spawn(&pid, path->narrow,
++                               file_actionsp, attrp, argvlist, envlist);
++    }
++#else
+ #ifdef HAVE_POSIX_SPAWNP
+     if (use_posix_spawnp) {
+         err_code = posix_spawnp(&pid, path->narrow,
+@@ -7436,6 +7473,7 @@ py_posix_spawn(int use_posix_spawnp, PyObject *module, path_t *path, PyObject *a
+         err_code = posix_spawn(&pid, path->narrow,
+                                file_actionsp, attrp, argvlist, envlist);
+     }
++#endif /* __dinoforge__ */
+     _Py_END_SUPPRESS_IPH
+ 
+     if (err_code) {

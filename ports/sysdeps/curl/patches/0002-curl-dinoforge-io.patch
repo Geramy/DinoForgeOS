@@ -1,0 +1,46 @@
+--- a/lib/vtls/nss.c	2026-12-28 13:14:52
++++ b/lib/vtls/nss.c	2026-12-28 13:14:53
+@@ -1664,9 +1664,14 @@
+   (void)data;
+   DEBUGASSERT(backend);
+ 
++#ifdef __dinoforge__
++  (void)buf;
++  rc = (SSL_DataPending(backend->handle) > 0) ? 1 : -1;
++#else
+   rc =
+     PR_Recv(backend->handle, (void *)&buf, 1, PR_MSG_PEEK,
+             PR_SecondsToInterval(1));
++#endif
+   if(rc > 0)
+     return 1; /* connection still in place */
+ 
+@@ -2486,8 +2491,14 @@
+ 
+   (void) data;
+ 
++#ifdef __dinoforge__
++  (void)fd;
++  (void)buf;
++  return SSL_DataPending(connssl->backend->handle) > 0;
++#else
+   /* Returns true in case of error to force reading. */
+   return PR_Recv(fd, (void *) &buf, 1, PR_MSG_PEEK, PR_INTERVAL_NO_WAIT) != 0;
++#endif
+ }
+ 
+ static ssize_t nss_recv(struct Curl_cfilter *cf,
+--- a/src/tool_operate.c	2023-02-19 23:10:42
++++ b/src/tool_operate.c	2026-12-28 13:14:53
+@@ -201,7 +201,11 @@
+ }
+ #endif /* __VMS */
+ 
++#ifdef __dinoforge__
++#define BUFFER_SIZE (32*1024)
++#else
+ #define BUFFER_SIZE (100*1024)
++#endif
+ 
+ struct per_transfer *transfers; /* first node */
+ static struct per_transfer *transfersl; /* last node */

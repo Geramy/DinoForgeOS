@@ -1,0 +1,27 @@
+name = "dinoforge-go-app"
+version = "0.1.0"
+arch = "aarch64"
+abi_version = 1
+license = "MIT"
+description = "DinoForgeOS Go (GOOS=dinoforge) application"
+publisher_id = "org.dinoforge.dev"
+
+[permissions.fs]
+read_paths = ["/workspace"]
+write_paths = ["/tmp"]
+
+[permissions.ipc]
+requested_services = ["fs"]
+
+[[loom_shaders]]
+name = "compute"
+source = "shaders/compute.loom"
+stage = "compute"
+entry = "vec_add"
+
+[[entrypoints]]
+id = "org.dinoforge.dinoforge-go-app"
+name = "dinoforge-go-app"
+exec = "bin/dinoforge-go-app"
+category = "utilities"
+pin_dock = false

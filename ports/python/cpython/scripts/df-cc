@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Compiler wrapper for cross-compiling C targets against DinoForgeOS musl sysroot.
+# Reads DINOFORGE_ARCH (aarch64|x86_64) and DINOFORGE_SYSROOT from environment.
+
+ARCH="${DINOFORGE_ARCH:?DINOFORGE_ARCH must be set}"
+SYSROOT="${DINOFORGE_SYSROOT:?DINOFORGE_SYSROOT must be set}"
+LLVM_BIN="${DINOFORGE_LLVM_BIN:-/opt/homebrew/opt/llvm@21/bin}"
+if [[ ! -x "${LLVM_BIN}/clang" ]]; then
+    LLVM_BIN="/opt/homebrew/opt/llvm/bin"
+fi
+CLANG_BIN="${LLVM_BIN}/clang"
+LD_LLD_BIN="${DINOFORGE_LD_LLD:-/opt/homebrew/bin/ld.lld}"
+if [[ ! -x "${LD_LLD_BIN}" && -x "${LLVM_BIN}/ld.lld" ]]; then
+    LD_LLD_BIN="${LLVM_BIN}/ld.lld"
+fi
+
+case "${ARCH}" in
+    aarch64)
+        CLANG_TARGET="aarch64-unknown-linux-musl"
+        ARCH_FLAGS="-march=armv8-a -ftls-model=initial-exec"
+        ;;
+    x86_64)
+        CLANG_TARGET="x86_64-unknown-linux-musl"
+        ARCH_FLAGS="-march=x86-64-v2 -ftls-model=initial-exec"
+        ;;
+    *)
+        echo "df-cc: unsupported arch '${ARCH}'" >&2
+        exit 1
+        ;;
+esac
+
+RES_INC="$("${CLANG_BIN}" -print-resource-dir)/include"
+INC="${SYSROOT}/include"
+LIB="${SYSROOT}/lib"
+
+is_compile_only=0
+is_shared=0
+is_preprocess=0
+has_input=0
+filtered_args=()
+for arg in "$@"; do
+    case "${arg}" in
+        -c) is_compile_only=1; filtered_args+=("${arg}") ;;
+        -E|-M|-MM) is_preprocess=1; filtered_args+=("${arg}") ;;
+        -shared) is_shared=1; filtered_args+=("${arg}") ;;
+        -latomic) ;;
+        -pthread) ;;
+        -m64|-m32) [[ "${ARCH}" == "aarch64" ]] || filtered_args+=("${arg}") ;;
+        -*) filtered_args+=("${arg}") ;;
+        *) has_input=1; filtered_args+=("${arg}") ;;
+    esac
+done
+
+COMMON_CFLAGS=(
+    "--target=${CLANG_TARGET}"
+    "-O2"
+    "-fPIC"
+    ${ARCH_FLAGS}
+    "-D__dinoforge__"
+    "-D__DINOFORGE_OS__"
+    "-Wno-unused-command-line-argument"
+)
+
+if [[ "${is_compile_only}" -eq 1 || "${is_preprocess}" -eq 1 || "${has_input}" -eq 0 ]]; then
+    exec "${CLANG_BIN}" "${COMMON_CFLAGS[@]}" \
+        -nostdinc -isystem "${INC}" -isystem "${RES_INC}" \
+        "${filtered_args[@]}"
+fi
+
+if [[ "${is_shared}" -eq 1 ]]; then
+    exec "${CLANG_BIN}" "${COMMON_CFLAGS[@]}" \
+        "--ld-path=${LD_LLD_BIN}" \
+        -nostdinc -isystem "${INC}" -isystem "${RES_INC}" \
+        -nostdlib \
+        -Wl,--hash-style=gnu \
+        -Wl,--pack-dyn-relocs=relr \
+        -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack -Wl,-z,max-page-size=4096 \
+        -Wl,-rpath,/lib \
+        -L"${LIB}" \
+        "${LIB}/crti.o" "${LIB}/crtbeginS.o" \
+        "${filtered_args[@]}" \
+        "${LIB}/libc.so" "${LIB}/ld-dino.so" "${LIB}/libclang_rt.builtins.a" "${LIB}/crtendS.o" "${LIB}/crtn.o"
+fi
+
+exec "${CLANG_BIN}" "${COMMON_CFLAGS[@]}" \
+    "--ld-path=${LD_LLD_BIN}" \
+    -nostdinc -isystem "${INC}" -isystem "${RES_INC}" \
+    -nostdlib -pie \
+    -Wl,--dynamic-linker=/lib/ld-dino.so \
+    -Wl,--hash-style=gnu \
+    -Wl,--pack-dyn-relocs=relr \
+    -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack -Wl,-z,max-page-size=4096 \
+    -Wl,-rpath,/lib \
+    -L"${LIB}" \
+    "${LIB}/crti.o" "${LIB}/Scrt1.o" "${LIB}/crtbeginS.o" \
+    "${filtered_args[@]}" \
+    "${LIB}/libc.so" "${LIB}/ld-dino.so" "${LIB}/libclang_rt.builtins.a" "${LIB}/crtendS.o" "${LIB}/crtn.o"

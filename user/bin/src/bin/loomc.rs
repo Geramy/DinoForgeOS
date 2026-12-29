@@ -21,7 +21,7 @@ use runtime_syslib::{Console, File, VmoAllocator, exit, proc};
 #[global_allocator]
 static ALLOC: VmoAllocator = VmoAllocator::new();
 
-const DINOFS_MAX_NAME_LEN: usize = 48;
+const DINOFS_MAX_NAME_LEN: usize = 255;
 const DEFAULT_INPUT_PATH: &str = "sdk/loom/dinoforge.loom";
 const DEFAULT_OUT_PREFIX: &str = "tmp/loom";
 
@@ -37,8 +37,9 @@ fn print_usage(out: &mut Console) {
 }
 
 fn read_dinofs_text(path: &str) -> Result<String, isize> {
+    let path = path.trim_matches('\0');
     let trimmed = path.trim_start_matches('/');
-    let file = File::open(trimmed).or_else(|_| File::open(path))?;
+    let file = File::open(path).or_else(|_| File::open(trimmed))?;
     let mut data = Vec::new();
     let mut chunk = [0u8; 512];
     let mut off = 0u64;
@@ -56,7 +57,7 @@ fn read_dinofs_text(path: &str) -> Result<String, isize> {
 }
 
 fn build_output_path(out_prefix: &str, kernel_name: &str, single_kernel: bool) -> String {
-    let norm = out_prefix.trim_matches('/');
+    let norm = out_prefix.trim_matches('\0').trim_end_matches('/');
     if single_kernel && norm.ends_with(".loom") && !norm.is_empty() && norm.len() <= DINOFS_MAX_NAME_LEN {
         return String::from(norm);
     }
@@ -77,13 +78,22 @@ fn build_output_path(out_prefix: &str, kernel_name: &str, single_kernel: bool) -
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
     let mut out = Console;
-    let mut arg_buf = [0u8; 256];
+    let mut arg_buf = [0u8; 2048];
     let alen = proc::get_args(&mut arg_buf);
-    let raw_args = core::str::from_utf8(&arg_buf[..alen]).unwrap_or("").trim();
+    let raw_args = core::str::from_utf8(&arg_buf[..alen.min(arg_buf.len())]).unwrap_or("");
 
     let mut args = Vec::new();
-    for tok in raw_args.split_whitespace() {
-        args.push(tok);
+    if raw_args.contains('\0') {
+        for tok in raw_args.split('\0').filter(|s| !s.is_empty()) {
+            args.push(tok);
+        }
+    } else {
+        for tok in raw_args.trim().split_whitespace() {
+            args.push(tok);
+        }
+    }
+    if args.first().is_some_and(|a| *a == "loomc" || a.ends_with("/loomc")) {
+        args.remove(0);
     }
 
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
