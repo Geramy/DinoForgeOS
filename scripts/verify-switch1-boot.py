@@ -1047,8 +1047,8 @@ def _build_fat32_sd_image(
     stage1_path: Path,
     esp_dir: Path | None,
 ) -> None:
-    """Create a 32 MiB MBR+FAT32 SD image containing EFI/DINOFORGE/{STAGE1.BIN,...}."""
-    size_bytes = 32 * 1024 * 1024
+    """Create a sparse MBR+FAT32 SD image that exercises multi-block SD reads."""
+    size_bytes = 512 * 1024 * 1024
     with sd_img_path.open("wb") as f:
         f.truncate(size_bytes)
 
@@ -1060,55 +1060,54 @@ def _build_fat32_sd_image(
             "FAT32 SD image tools missing (need mkfs.vfat + mmd + mcopy from dosfstools & mtools)"
         )
 
-    # Create a 32 MiB FAT32 volume directly (or MBR partition 1 at sector 2048).
-    # Create clean MBR with 1 FAT32 LBA (0x0C) partition at LBA 2048 so both MBR-aware
-    # and raw-VBR loaders work cleanly on Tegra SDMMC1.
+    # Place a valid FAT32 LBA partition at sector 2048. Eight-sector clusters force
+    # the BPMP loader's multi-block CMD18 path when it reads STAGE1.BIN.
     part_lba = 2048
     part_sectors = (size_bytes // 512) - part_lba
-    part_img = sd_img_path.with_suffix(".part")
-    try:
-        with part_img.open("wb") as pf:
-            pf.truncate(part_sectors * 512)
-        subprocess.run(
-            [mkfs, "-F", "32", "-n", "DINOFORGE", str(part_img)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            check=True,
-        )
-        subprocess.run([mmd, "-i", str(part_img), "::/EFI"], check=True)
-        subprocess.run([mmd, "-i", str(part_img), "::/EFI/DINOFORGE"], check=True)
-        subprocess.run(
-            [mcopy, "-i", str(part_img), str(stage1_path), "::/EFI/DINOFORGE/STAGE1.BIN"],
-            check=True,
-        )
-        if esp_dir and (esp_dir / "EFI" / "DINOFORGE").is_dir():
-            for fname in ("KERNEL.ELF", "KERNEL.SIG", "SYSCONFIG.BIN", "BINFS.PACK", "BOOT.POLICY"):
-                src = esp_dir / "EFI" / "DINOFORGE" / fname
-                if src.is_file():
-                    subprocess.run(
-                        [mcopy, "-i", str(part_img), str(src), f"::/EFI/DINOFORGE/{fname}"],
-                        check=True,
-                    )
-        # Write MBR partition table entry 0 (type 0x0C FAT32 LBA) + boot signature 0x55AA
-        mbr = bytearray(512)
-        struct.pack_into(
-            "<BBBBBBBBII",
-            mbr,
-            446,
-            0x00, 0x00, 0x00, 0x00,
-            0x0C,
-            0xFE, 0xFF, 0xFF,
-            part_lba,
-            part_sectors,
-        )
-        mbr[510] = 0x55
-        mbr[511] = 0xAA
-        with sd_img_path.open("r+b") as out_f, part_img.open("rb") as in_f:
-            out_f.write(mbr)
-            out_f.seek(part_lba * 512)
-            shutil.copyfileobj(in_f, out_f, length=1 << 20)
-    finally:
-        part_img.unlink(missing_ok=True)
+    mbr = bytearray(512)
+    struct.pack_into(
+        "<BBBBBBBBII",
+        mbr,
+        446,
+        0x00, 0x00, 0x00, 0x00,
+        0x0C,
+        0xFE, 0xFF, 0xFF,
+        part_lba,
+        part_sectors,
+    )
+    mbr[510:512] = b"\x55\xaa"
+    with sd_img_path.open("r+b") as out_f:
+        out_f.write(mbr)
+
+    subprocess.run(
+        [
+            mkfs, "-F", "32", "-n", "DINOFORGE", "-s", "8",
+            "--offset", str(part_lba), str(sd_img_path),
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        check=True,
+    )
+    with sd_img_path.open("rb") as image_file:
+        image_file.seek(part_lba * 512 + 13)
+        if image_file.read(1) != b"\x08":
+            raise ValueError("FAT32 SD image must have eight sectors per cluster")
+
+    mtools_image = f"{sd_img_path}@@{part_lba * 512}"
+    subprocess.run([mmd, "-i", mtools_image, "::/EFI"], check=True)
+    subprocess.run([mmd, "-i", mtools_image, "::/EFI/DINOFORGE"], check=True)
+    subprocess.run(
+        [mcopy, "-i", mtools_image, str(stage1_path), "::/EFI/DINOFORGE/STAGE1.BIN"],
+        check=True,
+    )
+    if esp_dir and (esp_dir / "EFI" / "DINOFORGE").is_dir():
+        for fname in ("KERNEL.ELF", "KERNEL.SIG", "SYSCONFIG.BIN", "BINFS.PACK", "BOOT.POLICY"):
+            src = esp_dir / "EFI" / "DINOFORGE" / fname
+            if src.is_file():
+                subprocess.run(
+                    [mcopy, "-i", mtools_image, str(src), f"::/EFI/DINOFORGE/{fname}"],
+                    check=True,
+                )
 
 
 def verify_tegra_qemu_boot(
@@ -1171,6 +1170,7 @@ def verify_tegra_qemu_boot(
     partial_buf = b""
     bpmp_seen = False
     stage1_seen = False
+    bpmp_fatal_line = ""
     iram_rejected = False
     timed_out = False
 
@@ -1208,10 +1208,16 @@ def verify_tegra_qemu_boot(
                     iram_rejected = True
                 if BPMP_SERIAL_MARKER in text:
                     bpmp_seen = True
+                if (
+                    f"{BPMP_SERIAL_MARKER} FATAL" in text
+                    or f"{BPMP_SERIAL_MARKER} PANIC" in text
+                ):
+                    bpmp_fatal_line = text
+                    break
                 if STAGE1_SERIAL_MARKER in text:
                     stage1_seen = True
                     break
-            if stage1_seen:
+            if stage1_seen or bpmp_fatal_line:
                 break
             if not bpmp_seen and BPMP_SERIAL_MARKER.encode("ascii") in partial_buf:
                 bpmp_seen = True
@@ -1225,6 +1231,11 @@ def verify_tegra_qemu_boot(
                 bpmp_seen = True
             if STAGE1_SERIAL_MARKER in tail:
                 stage1_seen = True
+            if (
+                f"{BPMP_SERIAL_MARKER} FATAL" in tail
+                or f"{BPMP_SERIAL_MARKER} PANIC" in tail
+            ):
+                bpmp_fatal_line = tail
     finally:
         timer.cancel()
         try:
@@ -1260,13 +1271,26 @@ def verify_tegra_qemu_boot(
         else f"missing `{BPMP_SERIAL_MARKER}` on Tegra X1 UART-A (lines: {' | '.join(lines[:8]) or '<none>'})",
     )
     if require_stage1_marker or stage1_seen:
+        if stage1_seen:
+            handoff_detail = (
+                f"BPMP -> SDMMC1 -> CCPLEX handoff emitted "
+                f"`{STAGE1_SERIAL_MARKER}` in {elapsed_ms} ms"
+            )
+        elif bpmp_fatal_line:
+            handoff_detail = (
+                f"BPMP stopped before CCPLEX handoff: {bpmp_fatal_line} "
+                f"({elapsed_ms} ms)"
+            )
+        else:
+            handoff_detail = (
+                f"BPMP ran but CCPLEX did not emit `{STAGE1_SERIAL_MARKER}` "
+                f"within {timeout_secs:g}s (lines: {' | '.join(lines[:10])})"
+            )
         report.add(
             stage,
             "tegra_ccplex_stage1_handoff",
             stage1_seen,
-            f"BPMP -> SDMMC1 -> CCPLEX handoff emitted `{STAGE1_SERIAL_MARKER}` in {elapsed_ms} ms"
-            if stage1_seen
-            else f"BPMP ran but CCPLEX did not emit `{STAGE1_SERIAL_MARKER}` within {timeout_secs:g}s (lines: {' | '.join(lines[:10])})",
+            handoff_detail,
         )
 
     post_qemu_pids = _list_qemu_pids()
