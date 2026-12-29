@@ -1,5 +1,5 @@
 use crate::android_bootimg;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use forge_manifest::{ArchKind, MachineManifest};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,10 +14,10 @@ pub fn should_pack_android_boot_img(manifest: &MachineManifest) -> bool {
         && manifest.machine.id != "nintendo-switch-1"
 }
 
-/// Returns `true` when `manifest` should emit a standalone Hekate / L4T ARM64 Linux `Image`
-/// (`dinoforge-<profile>-Image`) alongside the UEFI ESP.
+/// Emit a Hekate/L4T `Image` only for a profile with a native L4T boot contract.
+/// The current Switch 1 profile uses UEFI and does not provide a BL33 loader.
 pub fn should_pack_hekate_arm64_image(manifest: &MachineManifest) -> bool {
-    manifest.machine.id == "nintendo-switch-1"
+    manifest.machine.id == "nintendo-switch-1" && manifest.boot.protocol == "hekate-l4t"
 }
 
 /// Packs a standalone ARM64 Linux boot `Image` with a valid 64-byte `ARM\x64` header
@@ -25,12 +25,16 @@ pub fn should_pack_hekate_arm64_image(manifest: &MachineManifest) -> bool {
 /// page-aligned `image_size`, `flags = 0x0A` [LE + 4K pages + anywhere], `magic = 0x644D_5241`
 /// at offset `0x38`) prepended onto `kernel_bytes` and writes it to `out_path`.
 pub fn pack_arm64_linux_image(kernel_bytes: &[u8], out_path: &Path) -> Result<usize> {
+    let image_bytes = android_bootimg::prepend_arm64_image_header(kernel_bytes);
+    ensure!(
+        image_bytes.len() >= 68 && &image_bytes[64..68] != b"\x7fELF",
+        "ARM64 Image entry would execute an ELF header; build a native loader before packaging"
+    );
     if let Some(parent) = out_path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
-    let image_bytes = android_bootimg::prepend_arm64_image_header(kernel_bytes);
     fs::write(out_path, &image_bytes).with_context(|| {
         format!(
             "failed to write Hekate/L4T ARM64 Linux Image to {}",

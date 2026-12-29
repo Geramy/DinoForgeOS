@@ -72,13 +72,25 @@ jobs:
             cp "${SRC}/dinoforge-${PROFILE}-boot.img" "${OUT}/dinoforge-${PROFILE}-boot.img"
           fi
 
-          # 4. Nintendo Switch 1 Hekate / U-Boot UEFI SD-card bundle
+          # 4. Native Switch 1 bundle only after the required L4T stages exist.
           if [ "${PROFILE}" = "nintendo-switch-1" ] && [ -f "${SRC}/dinoforge-${PROFILE}-Image" ]; then
+            for stage in bl31.bin bl33.bin; do
+              if [ ! -s "${SRC}/${stage}" ]; then
+                echo "Switch 1 native bundle missing ${stage}" >&2
+                exit 1
+              fi
+            done
+            image_entry="$(od -An -tx1 -j64 -N4 "${SRC}/dinoforge-${PROFILE}-Image" | tr -d ' \n')"
+            if [ "${image_entry}" = "7f454c46" ]; then
+              echo "Switch 1 Image entry points at an ELF header" >&2
+              exit 1
+            fi
             cp "${SRC}/dinoforge-${PROFILE}-Image" "${OUT}/dinoforge-${PROFILE}-Image"
             STAGE="$(mktemp -d)"
             cp -R "${SRC}/esp/." "${STAGE}/"
             mkdir -p "${STAGE}/switchroot/dinoforge" "${STAGE}/bootloader/ini"
             cp "${SRC}/dinoforge-${PROFILE}-Image" "${STAGE}/switchroot/dinoforge/Image"
+            cp "${SRC}/bl31.bin" "${SRC}/bl33.bin" "${STAGE}/switchroot/dinoforge/"
             printf '%s\n' \
               "[DinoForgeOS (Tegra X1)]" \
               "l4t=1" \
@@ -91,12 +103,14 @@ jobs:
             printf '%s\n' \
               "DinoForgeOS — Nintendo Switch 1 (HAC-001 T210 / Mariko T210B01) Bundle" \
               "=====================================================================" \
-              "- Recommended boot path: Switch U-Boot UEFI -> EFI/BOOT/BOOTAA64.EFI -> KERNEL.ELF" \
+              "- Native boot path: Hekate L4T -> BL31 -> DinoForge BL33 -> kernel." \
               "- Includes Tablet UI (form_factor = \"tablet\") and Loom Maxwell sm_53 (gm20b) shaders." \
-              "- Hekate l4t entry template included in bootloader/ini/dinoforge.ini." \
+              "- Hekate entry and its required BL31/BL33 stages are included." \
               > "${STAGE}/README-SWITCH1.txt"
             (cd "${STAGE}" && zip -rq "${GITHUB_WORKSPACE}/${OUT}/dinoforge-${PROFILE}-sdcard.zip" .)
             rm -rf "${STAGE}"
+          elif [ "${PROFILE}" = "nintendo-switch-1" ]; then
+            echo "Native Switch 1 bundle withheld: no executable Image or BL33 build stage"
           fi
 
           ls -lh "${OUT}"
