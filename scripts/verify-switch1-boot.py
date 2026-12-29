@@ -156,6 +156,7 @@ class VerificationReport:
     stage1_path: str | None = None
     checks: list[CheckResult] = field(default_factory=list)
     qemu_uart_lines: list[str] = field(default_factory=list)
+    tegra_uart_lines: list[str] = field(default_factory=list)
 
     def add(self, stage: str, name: str, passed: bool, detail: str) -> bool:
         self.checks.append(CheckResult(stage=stage, name=name, passed=passed, detail=detail))
@@ -1035,6 +1036,253 @@ def verify_qemu_stage1_boot(
 
 
 # ---------------------------------------------------------------------------
+# Stage 4: Live Tegra X1 Hardware-Emulated Boot (`yellows8/tegra_qemu`)
+# ---------------------------------------------------------------------------
+
+BPMP_SERIAL_MARKER = "[DINOBOOT-BPMP]"
+
+
+def _build_fat32_sd_image(
+    sd_img_path: Path,
+    stage1_path: Path,
+    esp_dir: Path | None,
+) -> None:
+    """Create a 32 MiB MBR+FAT32 SD image containing EFI/DINOFORGE/{STAGE1.BIN,...}."""
+    size_bytes = 32 * 1024 * 1024
+    with sd_img_path.open("wb") as f:
+        f.truncate(size_bytes)
+
+    mkfs = shutil.which("mkfs.vfat") or shutil.which("mkfs.fat")
+    mmd = shutil.which("mmd")
+    mcopy = shutil.which("mcopy")
+    if not (mkfs and mmd and mcopy):
+        raise FileNotFoundError(
+            "FAT32 SD image tools missing (need mkfs.vfat + mmd + mcopy from dosfstools & mtools)"
+        )
+
+    # Create a 32 MiB FAT32 volume directly (or MBR partition 1 at sector 2048).
+    # Create clean MBR with 1 FAT32 LBA (0x0C) partition at LBA 2048 so both MBR-aware
+    # and raw-VBR loaders work cleanly on Tegra SDMMC1.
+    part_lba = 2048
+    part_sectors = (size_bytes // 512) - part_lba
+    part_img = sd_img_path.with_suffix(".part")
+    try:
+        with part_img.open("wb") as pf:
+            pf.truncate(part_sectors * 512)
+        subprocess.run(
+            [mkfs, "-F", "32", "-n", "DINOFORGE", str(part_img)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            check=True,
+        )
+        subprocess.run([mmd, "-i", str(part_img), "::/EFI"], check=True)
+        subprocess.run([mmd, "-i", str(part_img), "::/EFI/DINOFORGE"], check=True)
+        subprocess.run(
+            [mcopy, "-i", str(part_img), str(stage1_path), "::/EFI/DINOFORGE/STAGE1.BIN"],
+            check=True,
+        )
+        if esp_dir and (esp_dir / "EFI" / "DINOFORGE").is_dir():
+            for fname in ("KERNEL.ELF", "KERNEL.SIG", "SYSCONFIG.BIN", "BINFS.PACK", "BOOT.POLICY"):
+                src = esp_dir / "EFI" / "DINOFORGE" / fname
+                if src.is_file():
+                    subprocess.run(
+                        [mcopy, "-i", str(part_img), str(src), f"::/EFI/DINOFORGE/{fname}"],
+                        check=True,
+                    )
+        # Write MBR partition table entry 0 (type 0x0C FAT32 LBA) + boot signature 0x55AA
+        mbr = bytearray(512)
+        struct.pack_into(
+            "<BBBBBBBBII",
+            mbr,
+            446,
+            0x00, 0x00, 0x00, 0x00,
+            0x0C,
+            0xFE, 0xFF, 0xFF,
+            part_lba,
+            part_sectors,
+        )
+        mbr[510] = 0x55
+        mbr[511] = 0xAA
+        with sd_img_path.open("r+b") as out_f, part_img.open("rb") as in_f:
+            out_f.write(mbr)
+            out_f.seek(part_lba * 512)
+            shutil.copyfileobj(in_f, out_f, length=1 << 20)
+    finally:
+        part_img.unlink(missing_ok=True)
+
+
+def verify_tegra_qemu_boot(
+    payload_path: Path | None,
+    stage1_path: Path | None,
+    esp_dir: Path | None,
+    tegra_qemu_bin: str,
+    timeout_secs: float,
+    report: VerificationReport,
+    tmp_dir: Path,
+    require_stage1_marker: bool = False,
+) -> None:
+    stage = "tegra_qemu"
+    if not os.path.isfile(tegra_qemu_bin) or not os.access(tegra_qemu_bin, os.X_OK):
+        report.add(stage, "tegra_qemu_binary", False, f"not executable: {tegra_qemu_bin}")
+        return
+    if payload_path is None or not payload_path.is_file():
+        report.add(stage, "tegra_qemu_boot", False, "skipped: payload.bin missing")
+        return
+    if stage1_path is None or not stage1_path.is_file():
+        report.add(stage, "tegra_qemu_boot", False, "skipped: STAGE1.BIN missing")
+        return
+
+    sd_img = tmp_dir / "switch1-tegra-sd.img"
+    try:
+        _build_fat32_sd_image(sd_img, stage1_path, esp_dir)
+    except Exception as exc:
+        report.add(stage, "tegra_sd_image", False, f"failed building FAT32 SD image: {exc}")
+        return
+
+    cmd = [
+        tegra_qemu_bin,
+        "-machine", "tegrax1",
+        "-m", "4G",
+        "-bootloader", str(payload_path),
+        "-drive", f"if=sd,index=0,format=raw,file={sd_img}",
+        "-chardev", "stdio,id=char0",
+        "-serial", "chardev:char0",
+        "-display", "none",
+    ]
+
+    pre_qemu_pids = _list_qemu_pids()
+    start_ts = time.monotonic()
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        stdin=subprocess.DEVNULL,
+        bufsize=0,
+        start_new_session=True,
+    )
+    with _CLEANUP_LOCK:
+        _ACTIVE_PROCS.add(proc)
+
+    child_pid = proc.pid
+    assert proc.stdout is not None
+    os.set_blocking(proc.stdout.fileno(), False)
+
+    lines: list[str] = []
+    partial_buf = b""
+    bpmp_seen = False
+    stage1_seen = False
+    iram_rejected = False
+    timed_out = False
+
+    def _watchdog() -> None:
+        nonlocal timed_out
+        timed_out = True
+        _terminate_proc(proc)
+
+    timer = threading.Timer(timeout_secs, _watchdog)
+    timer.daemon = True
+    timer.start()
+
+    sel = selectors.DefaultSelector()
+    sel.register(proc.stdout, selectors.EVENT_READ)
+    try:
+        while True:
+            events = sel.select(timeout=0.1)
+            if not events:
+                if proc.poll() is not None or timed_out:
+                    break
+                continue
+            try:
+                chunk = proc.stdout.read(4096)
+            except BlockingIOError:
+                continue
+            if not chunk:
+                break
+            partial_buf += chunk
+            while b"\n" in partial_buf:
+                raw_line, partial_buf = partial_buf.split(b"\n", 1)
+                text = raw_line.decode("utf-8", errors="replace").rstrip("\r")
+                lines.append(text)
+                low = text.lower()
+                if "iram" in low and ("too large" in low or "exceed" in low or "cannot load" in low or "failed" in low):
+                    iram_rejected = True
+                if BPMP_SERIAL_MARKER in text:
+                    bpmp_seen = True
+                if STAGE1_SERIAL_MARKER in text:
+                    stage1_seen = True
+                    break
+            if stage1_seen:
+                break
+            if not bpmp_seen and BPMP_SERIAL_MARKER.encode("ascii") in partial_buf:
+                bpmp_seen = True
+            if not stage1_seen and STAGE1_SERIAL_MARKER.encode("ascii") in partial_buf:
+                stage1_seen = True
+                break
+        if partial_buf:
+            tail = partial_buf.decode("utf-8", errors="replace").rstrip("\r")
+            lines.append(tail)
+            if BPMP_SERIAL_MARKER in tail:
+                bpmp_seen = True
+            if STAGE1_SERIAL_MARKER in tail:
+                stage1_seen = True
+    finally:
+        timer.cancel()
+        try:
+            sel.unregister(proc.stdout)
+        except Exception:
+            pass
+        sel.close()
+        _terminate_proc(proc)
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
+        with _CLEANUP_LOCK:
+            _ACTIVE_PROCS.discard(proc)
+
+    elapsed_ms = int((time.monotonic() - start_ts) * 1000)
+    report.tegra_uart_lines = lines
+
+    report.add(
+        stage,
+        "tegra_iram_accepted",
+        not iram_rejected and (bpmp_seen or proc.returncode in (None, 0, -15, -9)),
+        f"tegrax1 accepted {payload_path.stat().st_size:,} B payload into IRAM (rc={proc.returncode}, {elapsed_ms} ms)"
+        if not iram_rejected
+        else f"tegrax1 rejected payload IRAM load: {' | '.join(lines[:5])}",
+    )
+    report.add(
+        stage,
+        "tegra_bpmp_uart_banner",
+        bpmp_seen,
+        f"BPMP emitted `{BPMP_SERIAL_MARKER}` on Tegra X1 UART-A ({elapsed_ms} ms)"
+        if bpmp_seen
+        else f"missing `{BPMP_SERIAL_MARKER}` on Tegra X1 UART-A (lines: {' | '.join(lines[:8]) or '<none>'})",
+    )
+    if require_stage1_marker or stage1_seen:
+        report.add(
+            stage,
+            "tegra_ccplex_stage1_handoff",
+            stage1_seen,
+            f"BPMP -> SDMMC1 -> CCPLEX handoff emitted `{STAGE1_SERIAL_MARKER}` in {elapsed_ms} ms"
+            if stage1_seen
+            else f"BPMP ran but CCPLEX did not emit `{STAGE1_SERIAL_MARKER}` within {timeout_secs:g}s (lines: {' | '.join(lines[:10])})",
+        )
+
+    post_qemu_pids = _list_qemu_pids()
+    stray_new = sorted(post_qemu_pids - pre_qemu_pids)
+    child_alive = _pid_is_alive(child_pid) or proc.poll() is None
+    report.add(
+        stage,
+        "tegra_qemu_no_stray_processes",
+        not child_alive and not stray_new,
+        f"tegra_qemu pid {child_pid} reaped cleanly; zero stray qemu-system-* processes"
+        if (not child_alive and not stray_new)
+        else f"stray tegra_qemu process(es): pid={child_pid} alive={child_alive} new={stray_new}",
+    )
+
+
+# ---------------------------------------------------------------------------
 # Artifact Resolution (`--forge-dir` or `--sdcard-zip`)
 # ---------------------------------------------------------------------------
 
@@ -1110,9 +1358,10 @@ def _extract_from_sdcard_zip(
 
 def print_report(report: VerificationReport, verbose: bool = False) -> None:
     stage_titles = {
-        "stage0": "[1/3] Stage-0 BPMP payload.bin (Tegra X1 IRAM & ARMv4T Disassembly)",
-        "stage1": "[2/3] Stage-1 AArch64 EFI/DINOFORGE/STAGE1.BIN (ARMd & Disassembly)",
-        "qemu": "[3/3] Live QEMU Cortex-A57 Execution Smoke Test",
+        "stage0": "[1/4] Stage-0 BPMP payload.bin (Tegra X1 IRAM & ARMv4T Disassembly)",
+        "stage1": "[2/4] Stage-1 AArch64 EFI/DINOFORGE/STAGE1.BIN (ARMd & Disassembly)",
+        "qemu": "[3/4] Live QEMU Cortex-A57 Execution Smoke Test",
+        "tegra_qemu": "[4/4] Live Tegra X1 Hardware-Emulated Boot (yellows8/tegra_qemu)",
     }
     print("=" * 78)
     print("DinoForgeOS Nintendo Switch 1 Bootloader Verification Report")
@@ -1121,7 +1370,7 @@ def print_report(report: VerificationReport, verbose: bool = False) -> None:
     print(f"Stage-0 bin : {report.payload_path or '<missing>'}")
     print(f"Stage-1 bin : {report.stage1_path or '<missing>'}")
 
-    for stage_key in ("stage0", "stage1", "qemu"):
+    for stage_key in ("stage0", "stage1", "qemu", "tegra_qemu"):
         stage_checks = [c for c in report.checks if c.stage == stage_key]
         if not stage_checks:
             continue
@@ -1132,9 +1381,15 @@ def print_report(report: VerificationReport, verbose: bool = False) -> None:
             print(f"  [{tag}] {chk.name}: {chk.detail}")
 
     if verbose and report.qemu_uart_lines:
-        print("\nQEMU UART Output:")
+        print("\nQEMU Cortex-A57 UART Output:")
         print("-" * 78)
         for line in report.qemu_uart_lines[:40]:
+            print(f"  | {line}")
+
+    if verbose and report.tegra_uart_lines:
+        print("\nTegra X1 (tegra_qemu) UART-A Output:")
+        print("-" * 78)
+        for line in report.tegra_uart_lines[:60]:
             print(f"  | {line}")
 
     passed_count = sum(1 for c in report.checks if c.passed)
@@ -1197,6 +1452,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help="Explicit path to qemu-system-aarch64 binary",
+    )
+    parser.add_argument(
+        "--tegra-qemu",
+        type=str,
+        default=None,
+        help="Path to yellows8/tegra_qemu qemu-system-aarch64 binary for live Tegra X1 (-machine tegrax1) BPMP boot test",
+    )
+    parser.add_argument(
+        "--require-tegra-stage1",
+        action="store_true",
+        help="Require tegra_qemu BPMP->SDMMC1->CCPLEX handoff to emit [DINOBOOT-STAGE1] (not just BPMP banner)",
+    )
+    parser.add_argument(
+        "--skip-virt-qemu",
+        action="store_true",
+        help="Skip standard QEMU virt Cortex-A57 Stage-1 test (useful when only tegra_qemu is installed)",
     )
     parser.add_argument(
         "--json",
@@ -1265,7 +1536,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         verify_stage1_binary(stage1_path, objdump_bin, report, verbose=args.verbose)
 
         # Check 3: Live QEMU Cortex-A57 Execution Smoke Test
-        verify_qemu_stage1_boot(stage1_path, qemu_bin, args.timeout, report)
+        if not args.skip_virt_qemu:
+            verify_qemu_stage1_boot(stage1_path, qemu_bin, args.timeout, report)
+
+        # Check 4: Live Tegra X1 Hardware-Emulated Boot (yellows8/tegra_qemu)
+        if args.tegra_qemu:
+            esp_dir = None
+            if args.sdcard_zip is None:
+                cand_esp = args.forge_dir / "esp"
+                if cand_esp.is_dir():
+                    esp_dir = cand_esp
+            verify_tegra_qemu_boot(
+                payload_path=payload_path,
+                stage1_path=stage1_path,
+                esp_dir=esp_dir,
+                tegra_qemu_bin=args.tegra_qemu,
+                timeout_secs=args.timeout,
+                report=report,
+                tmp_dir=tmp_dir,
+                require_stage1_marker=args.require_tegra_stage1,
+            )
 
     if args.json:
         payload_json = asdict(report)

@@ -56,6 +56,13 @@ jobs:
       - name: Install Clang, LLD, Zip, Zstd & System Libraries
         run: sudo apt-get update && sudo apt-get install -y clang lld zip zstd curl libssl-dev libsqlite3-dev libzstd-dev pkg-config
 
+      - name: Install Tegra X1 QEMU (qemu-t210) & FAT32 deps for Switch 1 boot gate
+        if: matrix.kind == 'switch1'
+        run: |
+          sudo apt-get install -y \
+            dosfstools mtools ninja-build meson \
+            libglib2.0-dev libpixman-1-dev libgcrypt20-dev python3-venv python3-tomli qemu-system-arm
+
       - name: Install Rust nightly toolchain
         uses: dtolnay/rust-toolchain@master
         with:
@@ -65,8 +72,28 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Cache yellows8/tegra_qemu (qemu-t210)
+        if: matrix.kind == 'switch1'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/tegra-qemu
+          key: tegra-qemu-${{ runner.os }}-1e835d58bbf9-v1
+
+      - name: Build or restore yellows8/tegra_qemu (Tegra X1 / T210 + BPMP)
+        if: matrix.kind == 'switch1'
+        run: bash scripts/build-tegra-qemu.sh "$HOME/.cache/tegra-qemu"
+
       - name: Build ${{ matrix.profile }} kernel, bootloader & base userspace
         run: cargo run -p xtask -- build --profile "${{ matrix.profile }}"
+
+      - name: Verify Switch 1 BPMP payload.bin & STAGE1.BIN in live Tegra X1 QEMU (qemu-t210)
+        if: matrix.kind == 'switch1'
+        run: |
+          python3 scripts/verify-switch1-boot.py \
+            --forge-dir target/forge/nintendo-switch-1 \
+            --tegra-qemu "$HOME/.cache/tegra-qemu/qemu-system-aarch64" \
+            --timeout 20 \
+            --verbose
 
       - name: Download, verify & stage full dev-ports suite (Firefox, VS Code, Node, Clang, CMake, Ninja, Python, Git, gh, OpenSSH)
         env:
