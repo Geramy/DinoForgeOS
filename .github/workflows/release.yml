@@ -92,6 +92,7 @@ jobs:
           python3 scripts/verify-switch1-boot.py \
             --forge-dir target/forge/nintendo-switch-1 \
             --tegra-qemu "$HOME/.cache/tegra-qemu/qemu-system-aarch64" \
+            --require-tegra-stage1 \
             --timeout 20 \
             --verbose
 
