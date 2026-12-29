@@ -4,7 +4,9 @@
 Signs staged artifacts via the locked `dinoci` SSH signing oracle before release
 packaging:
   - Tier-0 (`1.3.6.1.4.1.61337.1.0`): embeds `DFSIG01\\0` trailer into
-    `EFI/DINOFORGE/KERNEL.ELF` and writes detached `EFI/DINOFORGE/KERNEL.SIG`.
+    `EFI/DINOFORGE/KERNEL.ELF`, writes detached `EFI/DINOFORGE/KERNEL.SIG`,
+    signs `EFI/DINOFORGE/STAGE1.BIN` -> `EFI/DINOFORGE/STAGE1.BIN.sig` when
+    present, and signs optional flat boot payloads (`payload.bin`).
   - Tier-1 (`1.3.6.1.4.1.61337.1.1`): attaches `DFSPKI1\\0` trailer onto
     `SYSCONFIG.BIN` (if present in ESP or rootfs).
   - Tier-2 (`1.3.6.1.4.1.61337.1.2`): writes detached `.sig` signatures for
@@ -330,23 +332,34 @@ def sign_esp_artifacts(
     known_hosts_path: Path | None = None,
     oracle_cmd: Sequence[str] | None = None,
 ) -> dict[str, list[str]]:
-    """Signs ESP KERNEL.ELF (+ writes KERNEL.SIG), optional payload.bin, SYSCONFIG.BIN, and core daemons."""
+    """Signs ESP KERNEL.ELF (+ writes KERNEL.SIG), optional STAGE1.BIN & payload.bin, SYSCONFIG.BIN, and core daemons."""
     summary: dict[str, list[str]] = {"tier0": [], "tier1": [], "tier2": []}
 
     kernel_path = esp_dir / "EFI" / "DINOFORGE" / "KERNEL.ELF"
     if not kernel_path.is_file():
         raise SigningError(f"missing staged kernel ELF at {kernel_path}")
 
-    # 1. Tier-0: KERNEL.ELF attached DFSIG01 trailer + detached KERNEL.SIG (+ optional payload.bin)
+    # 1. Tier-0: KERNEL.ELF attached DFSIG01 trailer + detached KERNEL.SIG (+ optional STAGE1.BIN & payload.bin)
     raw_kernel = kernel_path.read_bytes()
     payload, _ = strip_dfsig_trailer(raw_kernel)
     k_sha = sha384_hex(payload)
 
     tier0_digests: list[tuple[str, str]] = [("KERNEL.ELF", k_sha)]
     validated_payloads: list[tuple[Path, bytes]] = []
+    flat_tier0_candidates: list[Path] = []
+    stage1_path = esp_dir / "EFI" / "DINOFORGE" / "STAGE1.BIN"
+    if stage1_path.is_file():
+        flat_tier0_candidates.append(stage1_path)
+    seen_resolved = {p.resolve() for p in flat_tier0_candidates}
     for p_path in payload_paths:
         if not p_path.is_file():
             continue
+        resolved = p_path.resolve()
+        if resolved not in seen_resolved:
+            seen_resolved.add(resolved)
+            flat_tier0_candidates.append(p_path)
+
+    for p_path in flat_tier0_candidates:
         p_bytes = p_path.read_bytes()
         if not p_bytes or p_bytes[:4] == b"\x7fELF" or p_bytes[:2] == b"MZ":
             raise SigningError(f"invalid flat boot payload at {p_path} (empty or ELF/MZ header)")

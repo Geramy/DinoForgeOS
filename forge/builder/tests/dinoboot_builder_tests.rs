@@ -1,10 +1,13 @@
 use boot_board_android_abl::{ARM64_BRANCH_OVER_HEADER, parse_android_arm64_image_stub};
-use boot_board_tegra210_switch1::{
-    ARMV4T_BRANCH_OVER_HEADER, SWITCH1_PAYLOAD_MAGIC, parse_switch1_payload,
-};
+use boot_board_tegra210_switch1::{ARMV4T_BRANCH_OVER_HEADER, SWITCH1_PAYLOAD_MAGIC};
 use forge_builder::android_bootimg::{BOOT_IMAGE_PAGE_SIZE, parse_boot_img_v4};
 use forge_builder::boot_images::pack_android_boot_img_if_needed;
-use forge_builder::switch1_payload::{pack_switch1_payload_if_needed, should_pack_switch1_payload};
+use forge_builder::switch1_payload::{
+    SWITCH1_PAYLOAD_MAX_BYTES, SWITCH1_STAGE1_ARMD_MAGIC, SWITCH1_STAGE1_BRANCH_OVER_HEADER,
+    SWITCH1_STAGE1_MIN_BYTES, TEGRA_X1_IRAM_SPAN_BYTES, locate_switch1_board_dir,
+    pack_switch1_payload_if_needed, should_pack_switch1_payload, validate_switch1_bpmp_payload,
+    validate_switch1_stage1,
+};
 use forge_builder::{esp_stage, resolve_kernel_root};
 use forge_manifest::MachineManifest;
 use std::fs;
@@ -61,6 +64,17 @@ fn emits_switch1_bpmp_payload_and_standalone_sd_bundle_never_elf_at_entry() {
     esp_stage::stage_esp(&sw1, &sw1_path, &work, None, &kernel_file, None, binfs).unwrap();
     assert!(work.join("esp/EFI/DINOFORGE/SYSCONFIG.BIN").is_file());
 
+    let board_dir = locate_switch1_board_dir(&work).expect("Switch 1 board dir must resolve");
+    let bpmp_manifest = board_dir.join("bpmp-stage0/Cargo.toml");
+    let stage1_manifest = board_dir.join("stage1-aarch64/Cargo.toml");
+    if !bpmp_manifest.is_file() || !stage1_manifest.is_file() {
+        // While bpmp-stage0 / stage1-aarch64 are absent, packing must fail closed rather than
+        // falling back to a stub or embedding KERNEL.ELF inside payload.bin.
+        assert!(pack_switch1_payload_if_needed(&sw1, &kernel_file, binfs, &work).is_err());
+        let _ = fs::remove_dir_all(&work);
+        return;
+    }
+
     let (payload_path, sd_dir) = pack_switch1_payload_if_needed(&sw1, &kernel_file, binfs, &work)
         .unwrap()
         .expect("Switch 1 must emit payload + SD dir");
@@ -70,29 +84,31 @@ fn emits_switch1_bpmp_payload_and_standalone_sd_bundle_never_elf_at_entry() {
     );
 
     let payload = fs::read(&payload_path).unwrap();
+    assert!(payload.len() >= 68 && payload.len() <= SWITCH1_PAYLOAD_MAX_BYTES);
+    assert!(payload.len() < TEGRA_X1_IRAM_SPAN_BYTES);
     assert_eq!(&payload[0..4], &ARMV4T_BRANCH_OVER_HEADER.to_le_bytes());
     assert_ne!(&payload[0..4], b"\x7fELF");
     assert_eq!(&payload[4..12], &SWITCH1_PAYLOAD_MAGIC);
-
-    let (hdr, stage1, _) = parse_switch1_payload(&payload).unwrap();
+    let hdr = validate_switch1_bpmp_payload(&payload).unwrap();
     assert_eq!(hdr.iram_entry, 0x4001_0000);
-    assert_ne!(&stage1[0..4], b"\x7fELF");
-    assert_eq!(&stage1[0..4], &ARM64_BRANCH_OVER_HEADER.to_le_bytes());
-    assert_eq!(&stage1[56..60], b"ARMd");
-    assert_ne!(&stage1[64..68], b"\x7fELF");
 
-    let parsed_stub = parse_android_arm64_image_stub(stage1).unwrap();
-    assert_eq!(parsed_stub.kernel_elf, kernel_elf.as_slice());
-    assert_eq!(parsed_stub.binfs_pack, Some(binfs.as_slice()));
-    assert!(parsed_stub.sysconfig.is_some());
+    let stage1_esp = work.join("esp/EFI/DINOFORGE/STAGE1.BIN");
+    assert!(stage1_esp.is_file(), "STAGE1.BIN must be staged into ESP");
+    let stage1 = fs::read(&stage1_esp).unwrap();
+    assert!(stage1.len() >= SWITCH1_STAGE1_MIN_BYTES);
+    assert_eq!(&stage1[0..4], &SWITCH1_STAGE1_BRANCH_OVER_HEADER.to_le_bytes());
+    assert_eq!(&stage1[0x38..0x3C], &SWITCH1_STAGE1_ARMD_MAGIC);
+    validate_switch1_stage1(&stage1).unwrap();
 
     // Standalone SD layout checks
     assert!(sd_dir.join("payload.bin").is_file());
     assert!(sd_dir.join("README-SWITCH1.txt").is_file());
+    assert!(sd_dir.join("EFI/DINOFORGE/STAGE1.BIN").is_file());
     assert!(sd_dir.join("EFI/DINOFORGE/KERNEL.ELF").is_file());
     assert!(sd_dir.join("EFI/DINOFORGE/SYSCONFIG.BIN").is_file());
     assert!(sd_dir.join("EFI/DINOFORGE/BINFS.PACK").is_file());
     assert_eq!(fs::read(sd_dir.join("payload.bin")).unwrap(), payload);
+    assert_eq!(fs::read(sd_dir.join("EFI/DINOFORGE/STAGE1.BIN")).unwrap(), stage1);
 
     let _ = fs::remove_dir_all(&work);
 }

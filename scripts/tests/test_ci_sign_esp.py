@@ -427,6 +427,83 @@ class CiSignEspTests(unittest.TestCase):
         )
         self.assertEqual(rc_leak, 1)
 
+    def test_tier0_signs_switch1_stage1_bin_when_present(self) -> None:
+        esp, _ = self._stage_fixture()
+        stage1_path = esp / "EFI" / "DINOFORGE" / "STAGE1.BIN"
+        stage1_buf = bytearray(8192)
+        stage1_buf[0:4] = b"\x10\x00\x00\x14"  # AArch64 b +0x40
+        stage1_buf[0x38:0x3C] = b"ARM\x64"
+        stage1_buf[0x40:0x44] = b"\xdf\x4f\x03\xd5"  # msr daifset, #0xf
+        stage1_path.write_bytes(bytes(stage1_buf))
+
+        oracle = self.tmp / "oracle_stage1.py"
+        write_mock_oracle(oracle, self.tmp)
+
+        rc = self.mod.main(
+            [
+                "--esp",
+                str(esp),
+                "--root-ca",
+                str(self.pki["root_crt"]),
+                "--tier0-cert",
+                str(self.pki["tier0_crt"]),
+                "--tier1-cert",
+                str(self.pki["tier1_crt"]),
+                "--tier2-cert",
+                str(self.pki["tier2_crt"]),
+                "--tag",
+                "v0.2.0",
+                "--repo",
+                "Geramy/DinoForgeOS",
+                "--run-id",
+                "67890",
+                "--require-signing",
+                "--oracle-cmd",
+                sys.executable,
+                str(oracle),
+            ]
+        )
+        self.assertEqual(rc, 0)
+
+        stage1_sig = esp / "EFI" / "DINOFORGE" / "STAGE1.BIN.sig"
+        self.assertTrue(stage1_sig.is_file(), "STAGE1.BIN.sig must be emitted")
+        self.mod.verify_openssl_tier_sig(
+            stage1_path.read_bytes(),
+            self.pki["tier0_crt"].read_bytes(),
+            stage1_sig.read_bytes(),
+            self.pki["root_crt"],
+            expected_tier=0,
+        )
+
+        # Tampering with STAGE1.BIN must fail Tier-0 signature verification
+        tampered = bytearray(stage1_path.read_bytes())
+        tampered[0x40] ^= 0xFF
+        with self.assertRaises(self.mod.SigningError):
+            self.mod.verify_openssl_tier_sig(
+                bytes(tampered),
+                self.pki["tier0_crt"].read_bytes(),
+                stage1_sig.read_bytes(),
+                self.pki["root_crt"],
+                expected_tier=0,
+            )
+
+        # ELF header in STAGE1.BIN must be rejected
+        stage1_path.write_bytes(b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 64)
+        rc_bad = self.mod.main(
+            [
+                "--esp",
+                str(esp),
+                "--root-ca",
+                str(self.pki["root_crt"]),
+                "--tier0-cert",
+                str(self.pki["tier0_crt"]),
+                "--oracle-cmd",
+                sys.executable,
+                str(oracle),
+            ]
+        )
+        self.assertEqual(rc_bad, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -96,7 +96,7 @@ jobs:
             --ca-tier config/certs/dinoforge-tier2-system-ca.crt \
             --rootfs "target/forge/${PROFILE}/rootfs"
 
-      - name: Sign in-ESP KERNEL.ELF + KERNEL.SIG, SYSCONFIG.BIN, payload.bin & core daemons via Remote SSH Oracle
+      - name: Sign in-ESP KERNEL.ELF + KERNEL.SIG, STAGE1.BIN, SYSCONFIG.BIN, payload.bin & core daemons via Remote SSH Oracle
         env:
           DINOFORGE_CI_SIGNER_SSH_KEY: ${{ secrets.DINOFORGE_CI_SIGNER_SSH_KEY }}
           DINOFORGE_SIGNER_HOST: ${{ secrets.DINOFORGE_SIGNER_HOST }}
@@ -154,23 +154,55 @@ jobs:
           case "${KIND}" in
             switch1)
               PAYLOAD="${SRC}/dinoforge-${PROFILE}-payload.bin"
+              STAGE1="${SRC}/esp/EFI/DINOFORGE/STAGE1.BIN"
               if [ ! -f "${PAYLOAD}" ]; then
                 echo "::error::Missing Switch 1 DinoBoot payload ${PAYLOAD}"
                 exit 1
               fi
-              python3 - "${PAYLOAD}" <<'PY'
-          import struct, sys
+              if [ ! -f "${STAGE1}" ]; then
+                echo "::error::Missing Switch 1 AArch64 Stage-1 binary ${STAGE1}"
+                exit 1
+              fi
+              python3 - "${PAYLOAD}" "${STAGE1}" <<'PY'
+          import sys
           from pathlib import Path
+
+          TEGRA_X1_IRAM_SPAN_BYTES = 196_608
+          SWITCH1_PAYLOAD_MAX_BYTES = 126 * 1024  # 129,024 bytes
+
           p = Path(sys.argv[1])
+          s1 = Path(sys.argv[2])
+
           data = p.read_bytes()
           if len(data) < 68 or data[:4] != b"\x0e\x00\x00\xea" or data[4:12] != b"DFSW1PL\x00":
               raise SystemExit(f"::error::{p} missing ARMv4T 0xEA00000E / DFSW1PL header")
-          print(f"[switch1] Verified standalone DinoBoot payload ({len(data)} bytes)")
+          if data[:4] == b"\x7fELF" or len(data) >= TEGRA_X1_IRAM_SPAN_BYTES or len(data) > SWITCH1_PAYLOAD_MAX_BYTES:
+              raise SystemExit(
+                  f"::error::{p} size {len(data)} bytes exceeds Switch 1 IRAM gate "
+                  f"(max {SWITCH1_PAYLOAD_MAX_BYTES} bytes, strictly < {TEGRA_X1_IRAM_SPAN_BYTES} bytes Tegra X1 IRAM)"
+              )
+
+          s1_data = s1.read_bytes()
+          if len(s1_data) < 4096:
+              raise SystemExit(
+                  f"::error::{s1} size {len(s1_data)} bytes < 4096 bytes "
+                  "(must be real compiled AArch64 Stage-1, not a placeholder stub)"
+              )
+          if s1_data[:4] != b"\x10\x00\x00\x14" or s1_data[0x38:0x3C] != b"ARM\x64":
+              raise SystemExit(f"::error::{s1} missing AArch64 0x14000010 branch / ARMd magic at +0x38")
+          wfe_nop_sled = (b"\x1f\x20\x03\xd5" * 7) + b"\x5f\x20\x03\xd5"
+          if len(s1_data) >= 0x7C and s1_data[0x5C:0x7C] == wfe_nop_sled:
+              raise SystemExit(f"::error::{s1} contains forbidden wfe NOP-sled placeholder stub at 0x5C..0x7C")
+
+          print(
+              f"[switch1] Verified BPMP payload.bin ({len(data)} bytes <= {SWITCH1_PAYLOAD_MAX_BYTES} B IRAM limit) "
+              f"and AArch64 STAGE1.BIN ({len(s1_data)} bytes, non-stub)"
+          )
           PY
               # Standalone RCM / modchip payload.bin for direct USB-C injection
               cp "${PAYLOAD}" "${OUT}/dinoforge-${PROFILE}-payload.bin"
 
-              # Complete FAT32 microSD card bundle with signed ESP + payload.bin + full DinoFS ROOTFS.IMG
+              # Complete FAT32 microSD card bundle with signed ESP (incl. STAGE1.BIN + STAGE1.BIN.sig) + payload.bin + full DinoFS ROOTFS.IMG
               cp -R "${SRC}/esp/." "${STAGE}/"
               cp "${PAYLOAD}" "${STAGE}/payload.bin"
               if [ -f "${PAYLOAD}.sig" ]; then
@@ -181,7 +213,8 @@ jobs:
                 "DinoForgeOS ${RELEASE_TAG} — Nintendo Switch 1 (HAC-001 T210 / Mariko T210B01) Full Prebuilt OS" \
                 "=============================================================================================" \
                 "1. Extract the entire contents of this ZIP to the root of a FAT32 microSD card." \
-                "2. Boot payload.bin via RCM USB-C (fusee-launcher / TegraRcmGUI) or modchip — zero Hekate or U-Boot required." \
+                "2. Boot payload.bin (<= 126 KiB ARMv4T BPMP Stage-0) via RCM USB-C (fusee-launcher / TegraRcmGUI) or modchip — zero Hekate or U-Boot required." \
+                "   Stage-0 initializes PMIC/LPDDR4/SDMMC1 and loads EFI/DINOFORGE/STAGE1.BIN (AArch64 Stage-1) -> EFI/DINOFORGE/KERNEL.ELF." \
                 "" \
                 "Bundled inside EFI/DINOFORGE/ROOTFS.IMG (1024 MiB DinoFS v4):" \
                 "  - Tablet UI (Loom Maxwell sm_53 / gm20b shaders)" \
