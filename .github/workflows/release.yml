@@ -248,7 +248,6 @@ jobs:
   build-sdk-and-sources:
     name: Build Compilers & SDK (${{ matrix.host_id }})
     runs-on: ${{ matrix.os }}
-    continue-on-error: ${{ matrix.optional == true }}
     strategy:
       fail-fast: false
       matrix:
@@ -256,11 +255,6 @@ jobs:
           - os: ubuntu-latest
             host_id: linux-x86_64
             emit_full_source: true
-            optional: false
-          - os: macos-14
-            host_id: macos-arm64
-            emit_full_source: false
-            optional: true
     steps:
       - uses: actions/checkout@v4
         with:
