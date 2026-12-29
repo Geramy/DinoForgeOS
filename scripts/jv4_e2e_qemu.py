@@ -842,18 +842,29 @@ def case_dev_sandbox(arch: str, artifacts_root: pathlib.Path, timeout_secs: int)
     cmd = build_qemu_cmd(arch, case_dir, esp_dir, disk_img, nvme_img, qmp_sock, ram_mb=512 if arch == "x86_64" else 1024)
 
     stage = 0
+    saw_prompt = False
+    saw_serviced = False
     saw_probe_pass = False
     saw_bad_sig_reject = False
     saw_hello_cpp = False
     saw_pki_cert = False
 
-    def on_prompt(pacer: SerialPacer) -> None:
+    def maybe_start(pacer: SerialPacer) -> None:
         nonlocal stage
-        stage = 1
-        pacer.send_line("/apps/jv4/dev_probe.elf --expect-dev")
+        if stage == 0 and saw_prompt and saw_serviced:
+            stage = 1
+            pacer.send_line("/apps/jv4/dev_probe.elf --expect-dev")
+
+    def on_prompt(pacer: SerialPacer) -> None:
+        nonlocal saw_prompt
+        saw_prompt = True
+        maybe_start(pacer)
 
     def on_line(line: str, pacer: SerialPacer, _get_qmp: Callable[[], QmpClient]) -> bool:
-        nonlocal stage, saw_probe_pass, saw_bad_sig_reject, saw_hello_cpp, saw_pki_cert
+        nonlocal stage, saw_serviced, saw_probe_pass, saw_bad_sig_reject, saw_hello_cpp, saw_pki_cert
+        if not saw_serviced and "[/services/serviced] daemon listening on" in line:
+            saw_serviced = True
+            maybe_start(pacer)
         if stage == 1 and "JV4_PROBE_PASS" in line:
             saw_probe_pass = True
             stage = 2
