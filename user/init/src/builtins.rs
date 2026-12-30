@@ -13,7 +13,7 @@ pub fn exec_builtin(state: &mut ShellState, cmd: &str, rest: &str) -> Option<boo
             let _ = writeln!(out, "DinoForgeOS Ring-3/EL0 Shell (PATH={}):", path_val);
             let _ = writeln!(
                 out,
-                "  Built-ins : help | echo | export K=V | env | cd [dir] | pwd | ps | uptime | path | write <f> <txt> | stat <f> | vpp | pin | accel | uname | exit"
+                "  Built-ins : help | echo | export K=V | env | cd [dir] | pwd | ps | uptime | path | write <f> <txt> | stat <f> | vpp | pin | accel | bootdiag | dmesg | uname | exit"
             );
             let _ = writeln!(
                 out,
@@ -166,6 +166,12 @@ pub fn exec_builtin(state: &mut ShellState, cmd: &str, rest: &str) -> Option<boo
                 let _ = writeln!(out, "vpp err: {}", e);
             }
         },
+        "bootdiag" => {
+            print_proc_file("/proc/bootdiag", &mut out);
+        }
+        "dmesg" => {
+            print_proc_file("/proc/bootlog", &mut out);
+        }
         "uname" => {
             let _ = writeln!(
                 out,
@@ -183,4 +189,23 @@ pub fn exec_builtin(state: &mut ShellState, cmd: &str, rest: &str) -> Option<boo
         _ => return None,
     }
     Some(false)
+}
+
+pub fn print_proc_file(path: &str, out: &mut Console) {
+    let Ok(f) = File::open(path) else {
+        return;
+    };
+    let mut buf = [0u8; 512];
+    let mut off = 0u64;
+    loop {
+        match f.read(&mut buf, off) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                off = off.saturating_add(n as u64);
+                if let Ok(s) = core::str::from_utf8(&buf[..n]) {
+                    let _ = write!(out, "{}", s);
+                }
+            }
+        }
+    }
 }

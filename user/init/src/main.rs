@@ -57,6 +57,9 @@ pub extern "C" fn _start() -> ! {
         }
     }
 
+    // Keep kernel storage/DinoFS/BOOT.LOG diagnostics visible right above the final shell prompt.
+    crate::builtins::print_proc_file("/proc/bootdiag", &mut out);
+
     let mut line_buf = [0u8; MAX_LINE_LEN];
     let mut pos = 0usize;
     let _ = write!(out, "dinoforge> ");
