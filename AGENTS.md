@@ -69,7 +69,9 @@ This document is the authoritative engineering standard for **all AI agents and 
 
 ## 6. Full Implementations, 5-Tier PKI Security & Honest Cryptography
 
-- **Real registers and real wire headers:** Every driver and protocol parser must use actual hardware register definitions, real IEEE/PCI/USB4/NCI/PM4/AQL/RTKit/TCP/TLS packet formats, and real state machines—no placeholder `Ok(())` no-ops or imitation mock apps pretending to be upstream software.
+- **Real registers, real wire headers, and COMPLETE end-to-end wiring (ZERO half-implemented features):**
+  - Every driver, bootloader stage, protocol parser, and OS feature must implement the **complete** hardware/protocol sequence — actual register definitions, full cold-boot init tables (e.g., full LPDDR4/4X SDRAM training, pinmux & power GPIOs, LCD panel DCS + backlight init, GICv2/GICv3 interrupt controllers), real IEEE/PCI/USB4/NCI/PM4/AQL/RTKit/TCP/TLS packet formats, and real state machines.
+  - **NEVER** ship placeholder `Ok(())` no-ops, `wfe` wait-loop stubs, simplified "just enough for QEMU" init paths that fail on cold-boot physical silicon, or standalone driver crates that pass host unit tests while never being wired into `kernel/core/src/boot/`, `kernel/arch/<isa>/`, `forge/codegen`, and `forge/builder`.
 - **5-Tier ECDSA P-384 PKI Hierarchy (Strict Tier Isolation):**
   - All system trust roots chain to offline **`DinoForgeOS Root CA`** (`secp384r1` / SHA-384, ~RSA-7680 security) split into 5 policy-isolated Intermediate CAs:
     - **Tier 0 (`1.3.6.1.4.1.61337.1.0`):** Bootloader, Kernel, A/B OS base images
@@ -155,3 +157,21 @@ Before marking any task or pull request complete:
      - On an `arm64` / `aarch64` dev machine (e.g., Apple Silicon Mac): run live QEMU tests on **`qemu-aarch64`** (`-accel hvf`).
      - On an `x86_64` dev machine: run live QEMU tests on **`qemu-x86_64`** (`-accel kvm` / `-accel hvf`).
    - Verify the **non-host architecture** locally via fast cross-compilation, linking, ELF/ABI audits (`cargo run -p xtask -- build --profile <other-arch>`), and host unit tests (`RUSTFLAGS="-D warnings" cargo test`) — do **not** burn minutes running heavy software-emulated cross-arch TCG QEMU loops during local development (leave cross-arch live QEMU execution to native CI runners unless explicitly requested).
+
+---
+
+## 11. Full End-to-End Implementation Mandate (Zero Half-Built Features, Zero Skipped Steps)
+
+- **No halfway implementations — every feature MUST be finished end-to-end:**
+  - A feature, driver, or hardware platform is **NOT** done just because a standalone library crate compiles and passes host unit tests.
+  - Every new or modified component MUST be wired completely through the live boot and runtime path:
+    1. **Bootloader stages:** Real compiled bare-metal binary within exact silicon limits (e.g., Tegra X1 IRAM `<= 126 KiB < 196,608 B`), complete cold-boot hardware bringup (clocks, PMIC rails, full SDRAM/LPDDR training tables, pad pinmux & power GPIOs, storage controller, display panel + backlight), and real kernel handoff — never a `wfe` stub or emulator-only shortcut.
+    2. **Kernel & Arch integration:** Wired into `kernel/arch/<isa>/` (matching the target's real interrupt controller, e.g., GICv2 vs GICv3, real timer, and real UART — NEVER hardcoding QEMU `virt` MMIO addresses), `kernel/core/src/boot/` (real storage controller + real DinoFS rootfs partition/image mount), display scanout, and live input (touchscreen, HID, Joy-Con, keyboard).
+    3. **Release packaging:** Every release artifact must contain the complete working boot + rootfs layout that the bootloader and kernel actually mount and execute (never drop a file like `ROOTFS.IMG` onto FAT32 without the kernel actually mounting it).
+- **Zero shallow / early-exit verification checks:**
+  - Never stop an emulator or CI boot test at an early Stage-0 or Stage-1 serial banner and claim the OS boots.
+  - End-to-end boot gates MUST run all the way through **Stage-0 → Stage-1 → `KERNEL.ELF` load & MMU handoff → real IRQ controller & timer init → storage & DinoFS rootfs mount → Ring-3 `init` & userspace execution** (and UI/app rendering where applicable).
+  - Never rely on emulator conveniences (pre-mapped RAM, ignored pinmux, absent backlight/PMIC checks) to claim physical-hardware readiness.
+- **Brutal honesty on readiness:**
+  - Never claim a platform or feature is "done", "ready", or "working" if ANY stage in the chain (cold-boot RAM training, pinmux, backlight, interrupt controller, rootfs mount, input, or userspace launch) is still missing, stubbed, or unwired.
+  - If an item is blocked or still in progress, state the exact missing pieces upfront with file and line references — and finish them instead of skipping past them.
