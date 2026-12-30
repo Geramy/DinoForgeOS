@@ -173,7 +173,7 @@ jobs:
       - name: Check FAT32 extent and changed-sector audit logic
         run: python3 -m unittest discover -s tests -p 'test_switch1_sd_audit.py' -v
 
-      - name: Build nintendo-switch-1 (11 KiB BPMP Stage-0 + AArch64 Stage-1 + Kernel + DinoFS ROOTFS.IMG)
+      - name: Build nintendo-switch-1 (BPMP Stage-0 + AArch64 Stage-1 + Kernel + DinoFS ROOTFS.IMG)
         run: |
           cargo run -p xtask -- build --profile nintendo-switch-1
           cargo run -p xtask -- mkfs \
