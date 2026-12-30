@@ -6,6 +6,7 @@ pub mod dialer;
 pub mod files;
 pub mod messages;
 pub mod monitor;
+pub mod monitor_types;
 pub mod nearby;
 pub mod security;
 pub mod settings;

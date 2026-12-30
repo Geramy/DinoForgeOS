@@ -10,7 +10,7 @@ use runtime_loom_ui::{
     layer_dirty_bit,
 };
 use runtime_syslib::proc::{MAP_ANON, MAP_PRIVATE, PROT_R, PROT_W};
-use runtime_syslib::{File, accel, fs, gfx, perm, proc, sec};
+use runtime_syslib::{File, accel, fs, gfx, perm, power, proc, sec};
 
 static RETAINED_FRAME_VA: AtomicUsize = AtomicUsize::new(0);
 
@@ -198,11 +198,16 @@ pub fn populate_modern_telemetry(shell: &mut DinoShell) {
 
     if let Ok(desc) = accel::query() {
         let ilen = desc.isa_name.iter().position(|&b| b == 0).unwrap_or(desc.isa_name.len());
-        let isa = core::str::from_utf8(&desc.isa_name[..ilen]).unwrap_or("gfx1151");
+        let isa = core::str::from_utf8(&desc.isa_name[..ilen]).unwrap_or("Loom GPU");
         let mut gbuf = FixedBuf::<64>::new();
-        let _ = write!(gbuf, "AMD RDNA {} · {} CU · Zero-Copy", isa, desc.compute_units);
+        if isa.contains(' ') {
+            let _ = write!(gbuf, "{} · {} CU · Zero-Copy", isa, desc.compute_units);
+        } else {
+            let _ = write!(gbuf, "Loom {} · {} CU · Zero-Copy", isa, desc.compute_units);
+        }
         shell.set_gpu_info(gbuf.as_str());
     }
+    refresh_system_studio_telemetry(shell);
     if let Ok(st) = sec::status() {
         let clen = st.chip_name.iter().position(|&b| b == 0).unwrap_or(st.chip_name.len());
         let chip = core::str::from_utf8(&st.chip_name[..clen]).unwrap_or("vTPM 2.0");
@@ -226,6 +231,15 @@ pub fn populate_modern_telemetry(shell: &mut DinoShell) {
         }
     }
     refresh_live_grants_db(shell);
+}
+
+pub fn refresh_system_studio_telemetry(shell: &mut DinoShell) -> bool {
+    if let Ok(st) = power::get_power_state() {
+        shell.sync_system_studio(&st);
+        true
+    } else {
+        false
+    }
 }
 
 pub fn refresh_live_grants_db(shell: &mut DinoShell) {

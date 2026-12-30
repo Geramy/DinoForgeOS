@@ -4,7 +4,7 @@ use runtime_syslib::{Console, File, perm, power, sec};
 
 use crate::app_discovery::{find_installed_firefox, spawn_app_async, spawn_session_command};
 use crate::ssh_ui::{apply_ssh_configuration, persist_lock_pin_config};
-use crate::telemetry::populate_modern_telemetry;
+use crate::telemetry::{populate_modern_telemetry, refresh_system_studio_telemetry};
 use crate::util::FixedBuf;
 use crate::window_server::WindowServer;
 
@@ -88,6 +88,7 @@ pub fn handle_shell_ui_event(
                 PowerProfile::MaxTurbo => 4,
             };
             let rc = power::set_power_mode(mode_raw);
+            refresh_system_studio_telemetry(shell);
             let _ = writeln!(
                 out,
                 "[shell] Power profile -> {:?} (mode={}, kernel={:?})",

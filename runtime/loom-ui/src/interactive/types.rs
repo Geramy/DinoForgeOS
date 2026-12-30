@@ -63,6 +63,8 @@ pub enum UiInputEvent {
     TouchDown { x: u32, y: u32 },
     TouchMove { x: u32, y: u32 },
     TouchUp { x: u32, y: u32 },
+    /// Physical console / handheld / phone hardware button (`1=Power`, `2=VolUp`, `3=VolDown`).
+    HwButton { key: u8, pressed: bool },
 }
 
 /// Low-level UI action returned by `DesktopSession::handle_event`.

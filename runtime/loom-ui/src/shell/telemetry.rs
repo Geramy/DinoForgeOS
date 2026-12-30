@@ -119,6 +119,16 @@ impl DinoShell {
         core::str::from_utf8(&self.device_name[..self.device_name_len]).unwrap_or("DinoForge")
     }
 
+    /// Updates live CPU, RAM (EMC/LPDDR), and GPU telemetry shown in System Studio.
+    pub fn sync_system_studio(&mut self, pwr: &runtime_abi::syscall::PowerStateAbi) {
+        self.studio_telemetry.update_from_power_state(pwr);
+        for i in 0..self.win_count {
+            if self.windows[i].app == crate::shell::ShellApp::Monitor && self.windows[i].open {
+                self.dirty_layers |= crate::shell::layer_dirty_bit(self.windows[i].layer_id);
+            }
+        }
+    }
+
     pub fn set_clock(&mut self, text: &str) {
         self.clock_len = copy_str(text, &mut self.clock);
     }

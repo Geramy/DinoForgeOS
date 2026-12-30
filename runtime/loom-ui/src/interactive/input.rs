@@ -167,6 +167,7 @@ impl DesktopSession {
                     pressed: false,
                 })
             }
+            UiInputEvent::HwButton { .. } => UiAction::None,
         }
     }
 }

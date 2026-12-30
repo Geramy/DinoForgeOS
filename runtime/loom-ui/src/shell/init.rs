@@ -2,6 +2,7 @@
 
 use crate::layout::Rect;
 use crate::phone::{CameraMode, PhoneLanguage};
+use crate::shell::apps::monitor_types::SystemStudioTelemetry;
 use crate::shell::apps::settings::{
     self, AutoLockTimeout, LiveGrantsState, SettingsCategory, TrustUiState,
 };
@@ -240,6 +241,7 @@ impl DinoShell {
             store: StoreState::new(),
             trust: TrustUiState::new(),
             live_grants: LiveGrantsState::new(),
+            studio_telemetry: SystemStudioTelemetry::new(),
         };
 
         s.set_device_name("DinoForge Edge 70");

@@ -72,6 +72,34 @@ impl DinoShell {
                 self.mark_focused_dirty();
                 self.handle_enter()
             }
+            UiInputEvent::HwButton { key, pressed: true } => match key {
+                2 => {
+                    self.volume_pct = (self.volume_pct.saturating_add(10)).min(100);
+                    self.dirty_layers |= crate::shell::DIRTY_TOPBAR | crate::shell::DIRTY_MENU;
+                    ShellAction::Redraw
+                }
+                3 => {
+                    self.volume_pct = self.volume_pct.saturating_sub(10);
+                    self.dirty_layers |= crate::shell::DIRTY_TOPBAR | crate::shell::DIRTY_MENU;
+                    ShellAction::Redraw
+                }
+                1 => {
+                    if self.locked {
+                        self.dirty_layers |= DIRTY_ALL;
+                    } else if self.pin_configured {
+                        self.lock_now();
+                    } else {
+                        self.open_menu = if self.open_menu == crate::shell::menus::MenuOpen::ControlCenter {
+                            crate::shell::menus::MenuOpen::None
+                        } else {
+                            crate::shell::menus::MenuOpen::ControlCenter
+                        };
+                        self.dirty_layers |= crate::shell::DIRTY_TOPBAR | crate::shell::DIRTY_MENU;
+                    }
+                    ShellAction::Redraw
+                }
+                _ => ShellAction::None,
+            },
             _ => ShellAction::None,
         }
     }

@@ -11,7 +11,8 @@ use crate::app_discovery::{discover_installed_apps, spawn_app_async};
 use crate::shell_actions::{LoopDirtyFlags, handle_shell_ui_event};
 use crate::ssh_ui::{load_lock_pin_config, refresh_ssh_status_from_daemons};
 use crate::telemetry::{
-    populate_modern_telemetry, read_machine_form_factor, sync_retained_layers,
+    populate_modern_telemetry, read_machine_form_factor, refresh_system_studio_telemetry,
+    sync_retained_layers,
 };
 use crate::util::FixedBuf;
 use crate::window_server::WindowServer;
@@ -26,6 +27,7 @@ pub fn decode_input_event(ev: InputEventAbi) -> Option<UiInputEvent> {
         6 => Some(UiInputEvent::TouchDown { x: ev.a, y: ev.b }),
         7 => Some(UiInputEvent::TouchMove { x: ev.a, y: ev.b }),
         8 => Some(UiInputEvent::TouchUp { x: ev.a, y: ev.b }),
+        10 => Some(UiInputEvent::HwButton { key: ev.a as u8, pressed: ev.b == 1 }),
         _ => None,
     }
 }
@@ -142,6 +144,7 @@ pub fn run_modern_shell(
     }
 
     let mut last_trust_paint: Option<(u32, u32)> = None;
+    let mut last_studio_ns: u64 = proc::clock_now_ns();
     loop {
         let mut dirty = LoopDirtyFlags {
             scene: false,
@@ -156,6 +159,14 @@ pub fn run_modern_shell(
             ev_budget += 1;
             if ev_budget >= 64 {
                 break;
+            }
+        }
+
+        let now_ns = proc::clock_now_ns();
+        if now_ns.saturating_sub(last_studio_ns) >= 400_000_000 {
+            last_studio_ns = now_ns;
+            if refresh_system_studio_telemetry(shell) && shell.dirty_layers != 0 {
+                dirty.scene = true;
             }
         }
 

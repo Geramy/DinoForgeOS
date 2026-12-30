@@ -1,6 +1,7 @@
 //! `DinoShell` core state struct definition.
 
 use crate::phone::{CameraMode, PhoneLanguage};
+use crate::shell::apps::monitor_types::SystemStudioTelemetry;
 use crate::shell::apps::settings::{
     AppPermEntry, AutoLockTimeout, LiveGrantsState, SettingsCategory, TrustUiState, UserProfileEntry,
 };
@@ -202,4 +203,7 @@ pub struct DinoShell {
 
     // Live data/services/userd/grants.db Approved/Denied Permissions Manager
     pub live_grants: LiveGrantsState,
+
+    // Live CPU / RAM / GPU frequency, usage & bandwidth telemetry for System Studio
+    pub studio_telemetry: SystemStudioTelemetry,
 }
