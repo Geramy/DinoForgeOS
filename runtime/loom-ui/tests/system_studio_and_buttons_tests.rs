@@ -3,7 +3,8 @@
 
 use runtime_abi::syscall::PowerStateAbi;
 use runtime_loom_ui::{
-    DinoShell, MenuOpen, ModernFrame, PowerProfile, ShellAction, ShellApp, ShellMode, UiInputEvent,
+    DIRTY_ALL, DinoShell, MenuOpen, ModernFrame, PowerProfile, ShellAction, ShellApp, ShellMode,
+    UiInputEvent,
 };
 
 #[test]
@@ -64,10 +65,47 @@ fn hw_buttons_adjust_volume_and_toggle_control_center_or_lock() {
     assert_eq!(act_dn, ShellAction::Redraw);
     assert_eq!(shell.volume_pct, start_vol);
 
+    // Release events for all hardware buttons must be ignored (no state changes)
+    let vol_before_rel = shell.volume_pct;
+    let locked_before_rel = shell.locked;
+    let menu_before_rel = shell.open_menu;
+    for key in [1u8, 2, 3] {
+        let act_rel = shell.handle_event(UiInputEvent::HwButton { key, pressed: false });
+        assert_eq!(act_rel, ShellAction::None);
+        assert_eq!(shell.volume_pct, vol_before_rel);
+        assert_eq!(shell.locked, locked_before_rel);
+        assert_eq!(shell.open_menu, menu_before_rel);
+    }
+
     // Without PIN configured, Power button toggles Control Center instead of trapping user
-    let act_pwr = shell.handle_event(UiInputEvent::HwButton { key: 1, pressed: true });
-    assert_eq!(act_pwr, ShellAction::Redraw);
+    assert!(!shell.pin_configured);
+    let act_pwr_open = shell.handle_event(UiInputEvent::HwButton { key: 1, pressed: true });
+    assert_eq!(act_pwr_open, ShellAction::Redraw);
     assert_eq!(shell.open_menu, MenuOpen::ControlCenter);
+    assert!(!shell.locked);
+
+    // Pressing Power again without PIN toggles Control Center back closed
+    let act_pwr_close = shell.handle_event(UiInputEvent::HwButton { key: 1, pressed: true });
+    assert_eq!(act_pwr_close, ShellAction::Redraw);
+    assert_eq!(shell.open_menu, MenuOpen::None);
+    assert!(!shell.locked);
+
+    // With PIN configured, Power button locks the shell and marks DIRTY_ALL
+    shell.pin_configured = true;
+    shell.dirty_layers = 0;
+    let act_pwr_lock = shell.handle_event(UiInputEvent::HwButton { key: 1, pressed: true });
+    assert_eq!(act_pwr_lock, ShellAction::Redraw);
+    assert!(shell.locked);
+    assert_eq!(shell.dirty_layers & DIRTY_ALL, DIRTY_ALL);
+
+    // Releasing Power while locked must remain a no-op
+    let act_rel_locked = shell.handle_event(UiInputEvent::HwButton { key: 1, pressed: false });
+    assert_eq!(act_rel_locked, ShellAction::None);
+    assert!(shell.locked);
+
+    // Reset unlocked state for System Studio Turbo click test
+    shell.locked = false;
+    shell.pin_configured = false;
 
     // Clicking Turbo in System Studio emits PowerModeChanged(MaxTurbo)
     shell.open_menu = MenuOpen::None;
