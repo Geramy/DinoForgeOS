@@ -1,6 +1,6 @@
 use core::fmt::Write;
-use runtime_loom_ui::{DIRTY_ALL, DinoShell, ShellAction, UiInputEvent};
-use runtime_syslib::{Console, File, perm, sec};
+use runtime_loom_ui::{DIRTY_ALL, DinoShell, PowerProfile, ShellAction, UiInputEvent};
+use runtime_syslib::{Console, File, perm, power, sec};
 
 use crate::app_discovery::{find_installed_firefox, spawn_app_async, spawn_session_command};
 use crate::ssh_ui::{apply_ssh_configuration, persist_lock_pin_config};
@@ -81,7 +81,18 @@ pub fn handle_shell_ui_event(
             dirty.scene = true;
         }
         ShellAction::PowerModeChanged(p) => {
-            let _ = writeln!(out, "[shell] Power profile -> {:?}", p);
+            let mode_raw: u8 = match p {
+                PowerProfile::UltraSaver => 0,
+                PowerProfile::Balanced => 2,
+                PowerProfile::Performance => 3,
+                PowerProfile::MaxTurbo => 4,
+            };
+            let rc = power::set_power_mode(mode_raw);
+            let _ = writeln!(
+                out,
+                "[shell] Power profile -> {:?} (mode={}, kernel={:?})",
+                p, mode_raw, rc
+            );
             dirty.scene = true;
         }
         ShellAction::NfcTapPay { last4 } => {

@@ -12,6 +12,7 @@ pub mod fs;
 pub mod gfx;
 pub mod io;
 pub mod net;
+pub mod power;
 pub mod proc;
 pub mod raw;
 pub mod sec;
@@ -28,6 +29,7 @@ pub use net::{
     IoVec, Socket, SocketMsgDesc, accept, bind, getsockname, listen, recvmsg, sendmsg, setsockopt,
     socketpair,
 };
+pub use power::{dvfs_vote, get_power_state, set_power_mode};
 pub use proc::{
     Channel, CoreLease, Fence, GET_PID, GET_TID, SpawnExDesc, Vmo, channel, clock_now_ns, exit,
     fence, futex, get_pid_tid, getpid, gettid, kill_signal, map_file_vmo, mmap_anon, pipe_create,

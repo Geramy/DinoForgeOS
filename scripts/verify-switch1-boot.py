@@ -1073,7 +1073,9 @@ TEGRA_FATAL_RE = re.compile(
     re.IGNORECASE,
 )
 
-SD_FAT32_MIN_SPC = 8  # 8 sectors/cluster = 4 KiB clusters (forces multi-block CMD18 reads)
+SD_FAT32_MIN_SPC = 8  # 8 sectors/cluster = 4 KiB minimum multi-block FAT32 floor
+SD_FAT32_DEFAULT_SPC = 32  # 32 sectors/cluster = 16 KiB clusters (real microSDXC geometry)
+SD_FAT32_VALID_SPCS: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64, 128)
 SD_BOOT_FILES: tuple[str, ...] = (
     "KERNEL.ELF",
     "KERNEL.SIG",
@@ -1142,15 +1144,22 @@ def _build_fat32_sd_image(
     stage1_path: Path,
     esp_dir: Path | None,
     extra_esp_dirs: Sequence[Path] = (),
+    fat32_spc: int = SD_FAT32_DEFAULT_SPC,
 ) -> SdImageInfo:
-    """Create a power-of-2 sparse MBR+FAT32 (`-s 8`) SD image with EFI/DINOFORGE/* files.
+    """Create a power-of-2 sparse MBR+FAT32 (`-s <fat32_spc>`) SD image with EFI/DINOFORGE/* files.
 
-    Uses `mkfs.vfat -F 32 -s 8` (4 KiB clusters) so every cluster read exercises multi-block
-    SDMMC1 `CMD18`, and verifies the FAT32 BPB `sectors_per_cluster` byte at offset `0x0D` is >= 8.
-    Minimum size is 512 MiB (sparse) to satisfy both the FAT32 >= 65,525 cluster minimum at
-    4 KiB/cluster (~260 MiB) and QEMU's power-of-2 SD card image requirement, scaling up to
-    the next power of 2 automatically when a large `ROOTFS.IMG` (e.g. 1024 MiB) is included.
+    Uses `mkfs.vfat -F 32 -s <fat32_spc>` (default 32 sectors = 16 KiB clusters) so every cluster
+    read exercises multi-block SDMMC1 `CMD18`, and verifies the FAT32 BPB `sectors_per_cluster`
+    byte at offset `0x0D` equals `fat32_spc` and is >= 8.
+    Automatically scales `size_bytes` to the next power of 2 satisfying both
+    `total_payload_bytes + 64 MiB` and FAT32's >= 65,525 cluster floor
+    (`(66_000 * fat32_spc * 512) + 64 MiB`; e.g., 2048 MiB sparse for `spc=32`).
     """
+    if fat32_spc not in SD_FAT32_VALID_SPCS:
+        raise ValueError(
+            f"invalid fat32_spc={fat32_spc} (must be power of 2 in {SD_FAT32_VALID_SPCS})"
+        )
+
     mkfs = shutil.which("mkfs.vfat") or shutil.which("mkfs.fat")
     mmd = shutil.which("mmd")
     mcopy = shutil.which("mcopy")
@@ -1164,9 +1173,11 @@ def _build_fat32_sd_image(
         src.stat().st_size for _, src in extra_files
     )
 
-    # Power-of-2 SD card image size (QEMU sd-card requirement) with >= 64 MiB headroom
-    # and >= 512 MiB floor so `mkfs.vfat -F 32 -s 8` always exceeds 65,525 clusters.
-    min_needed = total_payload_bytes + (64 * 1024 * 1024)
+    # Power-of-2 SD card image size (QEMU sd-card requirement) satisfying BOTH payload + 64 MiB
+    # headroom AND FAT32's >= 65,525 cluster floor ((66_000 * fat32_spc * 512) + 64 MiB).
+    payload_min_bytes = total_payload_bytes + (64 * 1024 * 1024)
+    fat32_min_bytes = (66_000 * fat32_spc * 512) + (64 * 1024 * 1024)
+    min_needed = max(payload_min_bytes, fat32_min_bytes)
     size_bytes = 512 * 1024 * 1024
     while size_bytes < min_needed:
         size_bytes *= 2
@@ -1184,7 +1195,7 @@ def _build_fat32_sd_image(
         with part_img.open("wb") as pf:
             pf.truncate(part_sectors * 512)
         res = subprocess.run(
-            [mkfs, "-F", "32", "-s", "8", "-n", "DINOFORGE", str(part_img)],
+            [mkfs, "-F", "32", "-s", str(fat32_spc), "-n", "DINOFORGE", str(part_img)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
@@ -1192,19 +1203,19 @@ def _build_fat32_sd_image(
         )
         if res.returncode != 0:
             raise RuntimeError(
-                f"{mkfs} -F 32 -s 8 failed (rc={res.returncode}): {res.stderr.strip()}"
+                f"{mkfs} -F 32 -s {fat32_spc} failed (rc={res.returncode}): {res.stderr.strip()}"
             )
 
-        # Verify FAT32 BPB byte at offset 0x0D (`BPB_SecPerClus`) is >= 8 (multi-block).
+        # Verify FAT32 BPB byte at offset 0x0D (`BPB_SecPerClus`) equals fat32_spc and is >= 8.
         with part_img.open("rb") as pf:
             bpb = pf.read(512)
         if len(bpb) < 512 or bpb[510:512] != b"\x55\xaa":
             raise RuntimeError("FAT32 partition VBR missing 0x55AA boot signature")
         sectors_per_cluster = bpb[0x0D]
-        if sectors_per_cluster < SD_FAT32_MIN_SPC:
+        if sectors_per_cluster != fat32_spc or sectors_per_cluster < SD_FAT32_MIN_SPC:
             raise RuntimeError(
                 f"FAT32 BPB offset 0x0D sectors_per_cluster={sectors_per_cluster} "
-                f"(< {SD_FAT32_MIN_SPC}); image is not multi-block FAT32"
+                f"(expected {fat32_spc} and >= {SD_FAT32_MIN_SPC})"
             )
 
         subprocess.run([mmd, "-i", str(part_img), "::/EFI"], env=mtools_env, check=True)
@@ -1258,10 +1269,11 @@ def _build_fat32_sd_image(
         with sd_img_path.open("rb") as check_f:
             check_f.seek(part_lba * 512 + 0x0D)
             final_spc_raw = check_f.read(1)
-        if not final_spc_raw or final_spc_raw[0] < SD_FAT32_MIN_SPC:
+        final_spc = final_spc_raw[0] if final_spc_raw else 0
+        if final_spc != fat32_spc or final_spc < SD_FAT32_MIN_SPC:
             raise RuntimeError(
-                f"assembled SD image FAT32 BPB sectors_per_cluster="
-                f"{final_spc_raw[0] if final_spc_raw else 0} < {SD_FAT32_MIN_SPC}"
+                f"assembled SD image FAT32 BPB sectors_per_cluster={final_spc} "
+                f"(expected {fat32_spc} and >= {SD_FAT32_MIN_SPC})"
             )
 
         return SdImageInfo(
@@ -1288,6 +1300,7 @@ def verify_tegra_qemu_boot(
     require_stage1_marker: bool = False,
     require_kernel: bool = False,
     extra_esp_dirs: Sequence[Path] = (),
+    fat32_spc: int = SD_FAT32_DEFAULT_SPC,
 ) -> None:
     stage = "tegra_qemu"
     if not os.path.isfile(tegra_qemu_bin) or not os.access(tegra_qemu_bin, os.X_OK):
@@ -1307,6 +1320,7 @@ def verify_tegra_qemu_boot(
             stage1_path,
             esp_dir,
             extra_esp_dirs=extra_esp_dirs,
+            fat32_spc=fat32_spc,
         )
     except Exception as exc:
         report.add(stage, "tegra_sd_image", False, f"failed building multi-block FAT32 SD image: {exc}")
@@ -1532,7 +1546,11 @@ def verify_tegra_qemu_boot(
 
     # 3. tegra_multiblock_fat32_stage1
     if require_kernel or require_stage1_marker or stage1_seen:
-        mb_stage1_ok = sd_info.sectors_per_cluster >= SD_FAT32_MIN_SPC and stage1_seen
+        mb_stage1_ok = (
+            sd_info.sectors_per_cluster == fat32_spc
+            and sd_info.sectors_per_cluster >= SD_FAT32_MIN_SPC
+            and stage1_seen
+        )
         report.add(
             stage,
             "tegra_multiblock_fat32_stage1",
@@ -1911,6 +1929,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--fat32-spc",
+        type=int,
+        choices=SD_FAT32_VALID_SPCS,
+        default=SD_FAT32_DEFAULT_SPC,
+        help=(
+            "FAT32 sectors per cluster for the tegra_qemu microSD image "
+            f"(power of 2 in {list(SD_FAT32_VALID_SPCS)}; default: {SD_FAT32_DEFAULT_SPC} = 16 KiB clusters)"
+        ),
+    )
+    parser.add_argument(
         "--skip-virt-qemu",
         action="store_true",
         help="Skip standard QEMU virt Cortex-A57 Stage-1 test (useful when only tegra_qemu is installed)",
@@ -2010,6 +2038,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 require_stage1_marker=args.require_tegra_stage1,
                 require_kernel=args.require_tegra_kernel,
                 extra_esp_dirs=extra_esp_dirs,
+                fat32_spc=args.fat32_spc,
             )
 
     if args.json:
