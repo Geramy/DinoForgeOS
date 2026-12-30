@@ -25,7 +25,10 @@ impl DinoShell {
                 self.cursor_x = x.min(self.width.saturating_sub(1));
                 self.cursor_y = y.min(self.height.saturating_sub(1));
                 self.pointer_down = true;
-                self.handle_press(self.cursor_x, self.cursor_y, true)
+                match self.handle_press(self.cursor_x, self.cursor_y, true) {
+                    ShellAction::None => ShellAction::CursorMoved,
+                    act => act,
+                }
             }
             UiInputEvent::MouseButton {
                 left: true,
@@ -75,12 +78,20 @@ impl DinoShell {
             UiInputEvent::HwButton { key, pressed: true } => match key {
                 2 => {
                     self.volume_pct = (self.volume_pct.saturating_add(10)).min(100);
-                    self.dirty_layers |= crate::shell::DIRTY_TOPBAR | crate::shell::DIRTY_MENU;
+                    self.dirty_layers |= if self.oobe_fullscreen || self.locked {
+                        DIRTY_ALL
+                    } else {
+                        crate::shell::DIRTY_TOPBAR | crate::shell::DIRTY_MENU
+                    };
                     ShellAction::Redraw
                 }
                 3 => {
                     self.volume_pct = self.volume_pct.saturating_sub(10);
-                    self.dirty_layers |= crate::shell::DIRTY_TOPBAR | crate::shell::DIRTY_MENU;
+                    self.dirty_layers |= if self.oobe_fullscreen || self.locked {
+                        DIRTY_ALL
+                    } else {
+                        crate::shell::DIRTY_TOPBAR | crate::shell::DIRTY_MENU
+                    };
                     ShellAction::Redraw
                 }
                 1 => {

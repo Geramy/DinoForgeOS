@@ -46,6 +46,7 @@ pub extern "C" fn _start() -> ! {
     for (svc_path, svc_args) in [
         ("/services/userd", "--daemon"),
         ("/services/serviced", "--daemon"),
+        ("/services/sessiond", "--daemon"),
     ] {
         match spawn_background_ex(&state, svc_path, svc_args) {
             Ok(pid) => {

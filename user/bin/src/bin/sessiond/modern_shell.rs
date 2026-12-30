@@ -74,6 +74,25 @@ pub fn run_modern_shell(
     skip_oobe: bool,
 ) -> ! {
     let mut out = Console;
+    let my_pid = proc::getpid() as u32;
+    {
+        let mut pid_buf = [0u8; 32];
+        if let Ok(f) = File::open("tmp/sessiond.pid")
+            && let Ok(n) = f.read(&mut pid_buf, 0)
+            && let Ok(s) = core::str::from_utf8(&pid_buf[..n])
+            && let Ok(old_pid) = s.trim().parse::<u32>()
+            && old_pid != 0
+            && old_pid != my_pid
+        {
+            let _ = proc::kill_signal(old_pid, 0, 15);
+        }
+        let mut cur_pid = FixedBuf::<24>::new();
+        let _ = writeln!(cur_pid, "{}", my_pid);
+        let _ = runtime_syslib::fs::mkdir("tmp");
+        if let Ok(f) = File::create("tmp/sessiond.pid") {
+            let _ = f.write(cur_pid.as_str().as_bytes());
+        }
+    }
     let mode = mode_override.unwrap_or_else(|| read_machine_form_factor(w, h));
     let shell_sz = ((core::mem::size_of::<DinoShell>() + 4095) & !4095) as u64;
     let ws_sz = ((core::mem::size_of::<WindowServer>() + 4095) & !4095) as u64;
