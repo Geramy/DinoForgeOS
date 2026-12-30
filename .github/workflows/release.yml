@@ -181,6 +181,17 @@ jobs:
                 echo "::error::Missing Switch 1 AArch64 Stage-1 binary ${STAGE1}"
                 exit 1
               fi
+              if [ ! -s "${STAGE1}.sig" ]; then
+                echo "::error::Missing Switch 1 Stage-1 Tier-0 signature ${STAGE1}.sig"
+                exit 1
+              fi
+              openssl x509 -in dinoforge/config/certs/dinoforge-tier0-kernel-ca.crt \
+                -pubkey -noout > "${STAGE}/stage1-tier0.pub"
+              if ! openssl dgst -sha384 -verify "${STAGE}/stage1-tier0.pub" \
+                -signature "${STAGE1}.sig" "${STAGE1}"; then
+                echo "::error::Switch 1 Stage-1 signature does not match the Stage-0 pinned Tier-0 public key"
+                exit 1
+              fi
               python3 - "${PAYLOAD}" "${STAGE1}" <<'PY'
           import sys
           from pathlib import Path
@@ -233,6 +244,7 @@ jobs:
                 "1. Extract the entire contents of this ZIP to the root of a FAT32 microSD card." \
                 "2. Boot payload.bin (<= 126 KiB ARMv4T BPMP Stage-0) via RCM USB-C (fusee-launcher / TegraRcmGUI) or modchip — zero Hekate or U-Boot required." \
                 "   Stage-0 initializes PMIC/LPDDR4/SDMMC1 and loads EFI/DINOFORGE/STAGE1.BIN (AArch64 Stage-1) -> EFI/DINOFORGE/KERNEL.ELF." \
+                "   Stage-0 verifies STAGE1.BIN.sig. RCM injection itself does not hardware-authenticate Stage-0; verify payload.bin before injection." \
                 "" \
                 "Bundled inside EFI/DINOFORGE/ROOTFS.IMG (1024 MiB DinoFS v4):" \
                 "  - Tablet UI (Loom Maxwell sm_53 / gm20b shaders)" \
@@ -362,7 +374,7 @@ jobs:
 
           ls -lh "$OUT"
 
-      - name: Verify Packaged Signed Switch 1 SD Bundle (BPMP -> Multi-Block FAT32 -> Signed STAGE1/KERNEL -> GICv2/Timer/1GiB DinoFS/PSCI/INIT) in Tegra X1 QEMU
+      - name: Verify Packaged Switch 1 SD Boot Milestones (BPMP -> Stage1 -> Tier0 kernel -> GICv2/Timer/1GiB DinoFS/PSCI/INIT) in Tegra X1 QEMU
         if: matrix.kind == 'switch1'
         env:
           PROFILE: ${{ matrix.profile }}

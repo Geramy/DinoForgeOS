@@ -1072,6 +1072,7 @@ TEGRA_FATAL_RE = re.compile(
 
 SD_FAT32_MIN_SPC = 8  # 8 sectors/cluster = 4 KiB clusters (forces multi-block CMD18 reads)
 SD_BOOT_FILES: tuple[str, ...] = (
+    "STAGE1.BIN.sig",
     "KERNEL.ELF",
     "KERNEL.SIG",
     "INIT.ELF",
@@ -1138,6 +1139,7 @@ def _build_fat32_sd_image(
     stage1_path: Path,
     esp_dir: Path | None,
     extra_esp_dirs: Sequence[Path] = (),
+    stage1_sig_path: Path | None = None,
 ) -> SdImageInfo:
     """Create a power-of-2 sparse MBR+FAT32 (`-s 8`) SD image with EFI/DINOFORGE/* files.
 
@@ -1156,6 +1158,11 @@ def _build_fat32_sd_image(
         )
 
     extra_files = _collect_sd_boot_files(esp_dir, extra_esp_dirs)
+    if stage1_sig_path is not None:
+        if not stage1_sig_path.is_file():
+            raise FileNotFoundError(f"Stage-1 signature override missing: {stage1_sig_path}")
+        extra_files = [(name, path) for name, path in extra_files if name != "STAGE1.BIN.sig"]
+        extra_files.insert(0, ("STAGE1.BIN.sig", stage1_sig_path))
     total_payload_bytes = stage1_path.stat().st_size + sum(
         src.stat().st_size for _, src in extra_files
     )
@@ -1283,6 +1290,7 @@ def verify_tegra_qemu_boot(
     require_stage1_marker: bool = False,
     require_kernel: bool = False,
     extra_esp_dirs: Sequence[Path] = (),
+    stage1_sig_path: Path | None = None,
 ) -> None:
     stage = "tegra_qemu"
     if not os.path.isfile(tegra_qemu_bin) or not os.access(tegra_qemu_bin, os.X_OK):
@@ -1302,6 +1310,7 @@ def verify_tegra_qemu_boot(
             stage1_path,
             esp_dir,
             extra_esp_dirs=extra_esp_dirs,
+            stage1_sig_path=stage1_sig_path,
         )
     except Exception as exc:
         report.add(stage, "tegra_sd_image", False, f"failed building multi-block FAT32 SD image: {exc}")
@@ -1807,6 +1816,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Explicit override path to Stage-1 AArch64 STAGE1.BIN",
     )
     parser.add_argument(
+        "--stage1-sig",
+        type=Path,
+        default=None,
+        help="Explicit override path to detached STAGE1.BIN.sig for the Tegra SD test image",
+    )
+    parser.add_argument(
         "--timeout",
         type=float,
         default=15.0,
@@ -1944,6 +1959,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 require_stage1_marker=args.require_tegra_stage1,
                 require_kernel=args.require_tegra_kernel,
                 extra_esp_dirs=extra_esp_dirs,
+                stage1_sig_path=args.stage1_sig,
             )
 
     if args.json:
