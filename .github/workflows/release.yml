@@ -86,14 +86,14 @@ jobs:
       - name: Build ${{ matrix.profile }} kernel, bootloader & base userspace
         run: cargo run -p xtask -- build --profile "${{ matrix.profile }}"
 
-      - name: Verify Switch 1 BPMP payload.bin & STAGE1.BIN in live Tegra X1 QEMU (qemu-t210)
+      - name: Verify Switch 1 Full Boot Chain (BPMP -> Multi-Block FAT32 -> STAGE1 -> Kernel/GICv2/Timer/DinoFS/PSCI/INIT) in Tegra X1 QEMU
         if: matrix.kind == 'switch1'
         run: |
           python3 scripts/verify-switch1-boot.py \
             --forge-dir target/forge/nintendo-switch-1 \
             --tegra-qemu "$HOME/.cache/tegra-qemu/qemu-system-aarch64" \
-            --require-tegra-stage1 \
-            --timeout 20 \
+            --require-tegra-kernel \
+            --timeout 90 \
             --verbose
 
       - name: Download, verify & stage full dev-ports suite (Firefox, VS Code, Node, Clang, CMake, Ninja, Python, Git, gh, OpenSSH)

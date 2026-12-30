@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic Nintendo Switch 1 (Tegra X1) bootloader verification & QEMU smoke test.
+"""Deterministic Nintendo Switch 1 (Tegra X1) bootloader & full-chain QEMU verification.
 
 Verifies:
   1. Stage-0 BPMP `payload.bin` Tegra X1 IRAM bounds, 64-byte header, absence of embedded
@@ -7,10 +7,16 @@ Verifies:
      hardware MMIO base constants: CAR, PMC, I2C5, EMC, MC, SDMMC1, SB, FLOW).
   2. Stage-1 AArch64 `EFI/DINOFORGE/STAGE1.BIN` size, 64-byte `ARMd` header, absence of the
      legacy placeholder `wfe` NOP-sled stub, and AArch64 disassembly (MMU setup: TTBR0_EL1,
-     TTBR1_EL1, SCTLR_EL1, MAIR_EL1, TCR_EL1; indirect branch `br xN`; `eret`).
+     TTBR1_EL1, SCTLR_EL1, MAIR_EL1, TCR_EL1; resident EL3 PSCI monitor: VBAR_EL3; indirect
+     branch `br xN`; `eret`).
   3. Live `qemu-system-aarch64` Cortex-A57 execution smoke test of `STAGE1.BIN` using
      event-driven UART stream matching for `[DINOBOOT-STAGE1]` (zero blind sleeps, strict
      watchdog timeout, guaranteed QEMU cleanup with zero stray processes).
+  4. Full end-to-end `yellows8/tegra_qemu` (`-machine tegrax1`) boot gate from a multi-block
+     (`-s 8`, `sectors_per_cluster >= 8`) MBR+FAT32 SD image through BPMP Stage-0 ->
+     `STAGE1.BIN` -> higher-half `KERNEL.ELF` -> Tegra X1 GICv2 + live ARM Generic Timer IRQs
+     (`timer_ticks > 0` and `hook_ticks > 0`) -> live `TegraSdmmc1` DinoFS rootfs mount ->
+     resident `VBAR_EL3` PSCI SMP -> Ring-3 `INIT.ELF`.
 """
 
 from __future__ import annotations
@@ -74,6 +80,7 @@ STAGE1_REQUIRED_INSNS: list[tuple[str, re.Pattern[str]]] = [
     ("msr sctlr_el1", re.compile(r"\bmsr\s+sctlr_el1\s*,", re.IGNORECASE)),
     ("msr mair_el1", re.compile(r"\bmsr\s+mair_el1\s*,", re.IGNORECASE)),
     ("msr tcr_el1", re.compile(r"\bmsr\s+tcr_el1\s*,", re.IGNORECASE)),
+    ("msr vbar_el3", re.compile(r"\bmsr\s+vbar_el3\s*,", re.IGNORECASE)),
     ("br xN", re.compile(r"\bbr\s+x(?:[0-9]|[12][0-9]|30)\b", re.IGNORECASE)),
     ("eret", re.compile(r"\beret\b", re.IGNORECASE)),
 ]
@@ -806,8 +813,8 @@ def verify_stage1_binary(
         detail = (
             "; ".join(f"{k} @ {matched[k]}" for k, _ in STAGE1_REQUIRED_INSNS)
             if verbose
-            else "all 7/7 AArch64 MMU + handoff instructions verified "
-            "(TTBR0_EL1, TTBR1_EL1, SCTLR_EL1, MAIR_EL1, TCR_EL1, br xN, eret)"
+            else f"all {len(STAGE1_REQUIRED_INSNS)}/{len(STAGE1_REQUIRED_INSNS)} AArch64 MMU, EL3 VBAR & handoff instructions verified "
+            "(TTBR0_EL1, TTBR1_EL1, SCTLR_EL1, MAIR_EL1, TCR_EL1, VBAR_EL3, br xN, eret)"
         )
         report.add(stage, "aarch64_mmu_and_handoff", True, detail)
 
@@ -1040,18 +1047,106 @@ def verify_qemu_stage1_boot(
 # ---------------------------------------------------------------------------
 
 BPMP_SERIAL_MARKER = "[DINOBOOT-BPMP]"
+KERNEL_BANNER_MARKER = "DinoForgeOS v2.1"
+KERNEL_BRINGUP_COMPLETE_MARKER = "[kernel]   v2.1 bring-up complete"
+
+KERNEL_IRQ_GICV2_RE = re.compile(r"\[irq\].*?\bchip=gicv2\b")
+KERNEL_SCHED_TICKS_RE = re.compile(r"\[sched\].*?\btimer_ticks=(\d+)\b.*?\bhook_ticks=(\d+)\b")
+KERNEL_DINOFS_OK_RE = re.compile(r"\[dinofs\]\s+OK\b")
+KERNEL_DINOFS_FAIL_RE = re.compile(r"\[dinofs\]\s+FAIL\b")
+KERNEL_SMP_ONLINE_RE = re.compile(r"\[smp\]\s+cores_online=(\d+)/(\d+)")
+KERNEL_INIT_LOADED_RE = re.compile(r"\[user\]\s+Loaded\s+INIT\.ELF\b")
+KERNEL_RING3_USER_RE = re.compile(r"(?:\[init\]|Ring-3/EL0|Ring-3\s+init)")
+
+TEGRA_FATAL_RE = re.compile(
+    r"(?:"
+    r"\bFATAL[:\s]|"
+    r"\[DINOBOOT-(?:BPMP|STAGE1)\]\s+PANIC\b|"
+    r"\bkernel\s+panic\b|"
+    r"\bpanicked\s+at\b|"
+    r"\b(?:Unhandled|Sync|SError)\s+Exception\b|"
+    r"\bEL3\s+(?:crash|fault|exception|panic|trap)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+SD_FAT32_MIN_SPC = 8  # 8 sectors/cluster = 4 KiB clusters (forces multi-block CMD18 reads)
+SD_BOOT_FILES: tuple[str, ...] = (
+    "KERNEL.ELF",
+    "KERNEL.SIG",
+    "INIT.ELF",
+    "SYSCONFIG.BIN",
+    "BINFS.PACK",
+    "BOOT.POLICY",
+    "MACHINE.TOML",
+    "ROOTFS.IMG",
+)
+
+
+@dataclass
+class SdImageInfo:
+    path: Path
+    size_bytes: int
+    sectors_per_cluster: int
+    copied_files: list[str]
+    has_init_elf: bool
+    has_rootfs_img: bool
+
+
+def _collect_sd_boot_files(
+    esp_dir: Path | None,
+    extra_esp_dirs: Sequence[Path] = (),
+) -> list[tuple[str, Path]]:
+    """Find all optional EFI/DINOFORGE/* artifacts across esp_dir and extra search roots."""
+    search_roots: list[Path] = []
+    if esp_dir is not None and esp_dir.is_dir():
+        search_roots.append(esp_dir)
+    for d in extra_esp_dirs:
+        if d.is_dir() and d not in search_roots:
+            search_roots.append(d)
+
+    found: list[tuple[str, Path]] = []
+    seen: set[str] = set()
+    for fname in SD_BOOT_FILES:
+        if fname in seen:
+            continue
+        chosen: Path | None = None
+        for root in search_roots:
+            for cand in (
+                root / "EFI" / "DINOFORGE" / fname,
+                root / "efi" / "dinoforge" / fname.lower(),
+            ):
+                if cand.is_file():
+                    chosen = cand
+                    break
+            if chosen is not None:
+                break
+        if chosen is None and fname == "ROOTFS.IMG":
+            for root in search_roots:
+                cand = root / "rootfs.img"
+                if cand.is_file():
+                    chosen = cand
+                    break
+        if chosen is not None:
+            found.append((fname, chosen))
+            seen.add(fname)
+    return found
 
 
 def _build_fat32_sd_image(
     sd_img_path: Path,
     stage1_path: Path,
     esp_dir: Path | None,
-) -> None:
-    """Create a 32 MiB MBR+FAT32 SD image containing EFI/DINOFORGE/{STAGE1.BIN,...}."""
-    size_bytes = 32 * 1024 * 1024
-    with sd_img_path.open("wb") as f:
-        f.truncate(size_bytes)
+    extra_esp_dirs: Sequence[Path] = (),
+) -> SdImageInfo:
+    """Create a power-of-2 sparse MBR+FAT32 (`-s 8`) SD image with EFI/DINOFORGE/* files.
 
+    Uses `mkfs.vfat -F 32 -s 8` (4 KiB clusters) so every cluster read exercises multi-block
+    SDMMC1 `CMD18`, and verifies the FAT32 BPB `sectors_per_cluster` byte at offset `0x0D` is >= 8.
+    Minimum size is 512 MiB (sparse) to satisfy both the FAT32 >= 65,525 cluster minimum at
+    4 KiB/cluster (~260 MiB) and QEMU's power-of-2 SD card image requirement, scaling up to
+    the next power of 2 automatically when a large `ROOTFS.IMG` (e.g. 1024 MiB) is included.
+    """
     mkfs = shutil.which("mkfs.vfat") or shutil.which("mkfs.fat")
     mmd = shutil.which("mmd")
     mcopy = shutil.which("mcopy")
@@ -1060,35 +1155,69 @@ def _build_fat32_sd_image(
             "FAT32 SD image tools missing (need mkfs.vfat + mmd + mcopy from dosfstools & mtools)"
         )
 
-    # Create a 32 MiB FAT32 volume directly (or MBR partition 1 at sector 2048).
-    # Create clean MBR with 1 FAT32 LBA (0x0C) partition at LBA 2048 so both MBR-aware
-    # and raw-VBR loaders work cleanly on Tegra SDMMC1.
+    extra_files = _collect_sd_boot_files(esp_dir, extra_esp_dirs)
+    total_payload_bytes = stage1_path.stat().st_size + sum(
+        src.stat().st_size for _, src in extra_files
+    )
+
+    # Power-of-2 SD card image size (QEMU sd-card requirement) with >= 64 MiB headroom
+    # and >= 512 MiB floor so `mkfs.vfat -F 32 -s 8` always exceeds 65,525 clusters.
+    min_needed = total_payload_bytes + (64 * 1024 * 1024)
+    size_bytes = 512 * 1024 * 1024
+    while size_bytes < min_needed:
+        size_bytes *= 2
+
+    with sd_img_path.open("wb") as f:
+        f.truncate(size_bytes)
+
     part_lba = 2048
     part_sectors = (size_bytes // 512) - part_lba
     part_img = sd_img_path.with_suffix(".part")
+    mtools_env = {**os.environ, "MTOOLS_SKIP_CHECK": "1"}
+    copied_files: list[str] = ["STAGE1.BIN"]
+
     try:
         with part_img.open("wb") as pf:
             pf.truncate(part_sectors * 512)
-        subprocess.run(
-            [mkfs, "-F", "32", "-n", "DINOFORGE", str(part_img)],
+        res = subprocess.run(
+            [mkfs, "-F", "32", "-s", "8", "-n", "DINOFORGE", str(part_img)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
-            check=True,
+            text=True,
+            check=False,
         )
-        subprocess.run([mmd, "-i", str(part_img), "::/EFI"], check=True)
-        subprocess.run([mmd, "-i", str(part_img), "::/EFI/DINOFORGE"], check=True)
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"{mkfs} -F 32 -s 8 failed (rc={res.returncode}): {res.stderr.strip()}"
+            )
+
+        # Verify FAT32 BPB byte at offset 0x0D (`BPB_SecPerClus`) is >= 8 (multi-block).
+        with part_img.open("rb") as pf:
+            bpb = pf.read(512)
+        if len(bpb) < 512 or bpb[510:512] != b"\x55\xaa":
+            raise RuntimeError("FAT32 partition VBR missing 0x55AA boot signature")
+        sectors_per_cluster = bpb[0x0D]
+        if sectors_per_cluster < SD_FAT32_MIN_SPC:
+            raise RuntimeError(
+                f"FAT32 BPB offset 0x0D sectors_per_cluster={sectors_per_cluster} "
+                f"(< {SD_FAT32_MIN_SPC}); image is not multi-block FAT32"
+            )
+
+        subprocess.run([mmd, "-i", str(part_img), "::/EFI"], env=mtools_env, check=True)
+        subprocess.run([mmd, "-i", str(part_img), "::/EFI/DINOFORGE"], env=mtools_env, check=True)
         subprocess.run(
             [mcopy, "-i", str(part_img), str(stage1_path), "::/EFI/DINOFORGE/STAGE1.BIN"],
+            env=mtools_env,
             check=True,
         )
-        if esp_dir and (esp_dir / "EFI" / "DINOFORGE").is_dir():
-            for fname in ("KERNEL.ELF", "KERNEL.SIG", "SYSCONFIG.BIN", "BINFS.PACK", "BOOT.POLICY"):
-                src = esp_dir / "EFI" / "DINOFORGE" / fname
-                if src.is_file():
-                    subprocess.run(
-                        [mcopy, "-i", str(part_img), str(src), f"::/EFI/DINOFORGE/{fname}"],
-                        check=True,
-                    )
+        for fname, src in extra_files:
+            subprocess.run(
+                [mcopy, "-i", str(part_img), str(src), f"::/EFI/DINOFORGE/{fname}"],
+                env=mtools_env,
+                check=True,
+            )
+            copied_files.append(fname)
+
         # Write MBR partition table entry 0 (type 0x0C FAT32 LBA) + boot signature 0x55AA
         mbr = bytearray(512)
         struct.pack_into(
@@ -1103,10 +1232,42 @@ def _build_fat32_sd_image(
         )
         mbr[510] = 0x55
         mbr[511] = 0xAA
+
+        # Sparse-aware copy into sd_img_path so 512 MiB / 2048 MiB images stay fast and light on disk.
+        chunk_size = 1 << 20
+        zero_chunk = bytes(chunk_size)
         with sd_img_path.open("r+b") as out_f, part_img.open("rb") as in_f:
             out_f.write(mbr)
             out_f.seek(part_lba * 512)
-            shutil.copyfileobj(in_f, out_f, length=1 << 20)
+            while True:
+                buf = in_f.read(chunk_size)
+                if not buf:
+                    break
+                if len(buf) == chunk_size and buf == zero_chunk:
+                    out_f.seek(chunk_size, os.SEEK_CUR)
+                elif not any(buf):
+                    out_f.seek(len(buf), os.SEEK_CUR)
+                else:
+                    out_f.write(buf)
+
+        # Re-verify assembled MBR+FAT32 BPB sectors_per_cluster at LBA 2048 + 0x0D.
+        with sd_img_path.open("rb") as check_f:
+            check_f.seek(part_lba * 512 + 0x0D)
+            final_spc_raw = check_f.read(1)
+        if not final_spc_raw or final_spc_raw[0] < SD_FAT32_MIN_SPC:
+            raise RuntimeError(
+                f"assembled SD image FAT32 BPB sectors_per_cluster="
+                f"{final_spc_raw[0] if final_spc_raw else 0} < {SD_FAT32_MIN_SPC}"
+            )
+
+        return SdImageInfo(
+            path=sd_img_path,
+            size_bytes=size_bytes,
+            sectors_per_cluster=final_spc_raw[0],
+            copied_files=copied_files,
+            has_init_elf="INIT.ELF" in copied_files,
+            has_rootfs_img="ROOTFS.IMG" in copied_files,
+        )
     finally:
         part_img.unlink(missing_ok=True)
 
@@ -1120,6 +1281,8 @@ def verify_tegra_qemu_boot(
     report: VerificationReport,
     tmp_dir: Path,
     require_stage1_marker: bool = False,
+    require_kernel: bool = False,
+    extra_esp_dirs: Sequence[Path] = (),
 ) -> None:
     stage = "tegra_qemu"
     if not os.path.isfile(tegra_qemu_bin) or not os.access(tegra_qemu_bin, os.X_OK):
@@ -1134,9 +1297,14 @@ def verify_tegra_qemu_boot(
 
     sd_img = tmp_dir / "switch1-tegra-sd.img"
     try:
-        _build_fat32_sd_image(sd_img, stage1_path, esp_dir)
+        sd_info = _build_fat32_sd_image(
+            sd_img,
+            stage1_path,
+            esp_dir,
+            extra_esp_dirs=extra_esp_dirs,
+        )
     except Exception as exc:
-        report.add(stage, "tegra_sd_image", False, f"failed building FAT32 SD image: {exc}")
+        report.add(stage, "tegra_sd_image", False, f"failed building multi-block FAT32 SD image: {exc}")
         return
 
     cmd = [
@@ -1144,7 +1312,7 @@ def verify_tegra_qemu_boot(
         "-machine", "tegrax1",
         "-m", "4G",
         "-bootloader", str(payload_path),
-        "-drive", f"if=sd,index=0,format=raw,file={sd_img}",
+        "-drive", f"if=sd,index=0,format=raw,file={sd_info.path}",
         "-chardev", "stdio,id=char0",
         "-serial", "chardev:char0",
         "-display", "none",
@@ -1169,10 +1337,87 @@ def verify_tegra_qemu_boot(
 
     lines: list[str] = []
     partial_buf = b""
+    iram_rejected = False
     bpmp_seen = False
     stage1_seen = False
-    iram_rejected = False
+    kernel_entry_seen = False
+    gicv2_seen = False
+    gicv2_line = ""
+    sched_seen = False
+    sched_line = ""
+    timer_ticks = 0
+    hook_ticks = 0
+    dinofs_seen = False
+    dinofs_line = ""
+    dinofs_fail_line = ""
+    smp_seen = False
+    smp_line = ""
+    init_loaded_seen = False
+    init_loaded_line = ""
+    init_ring3_seen = False
+    init_ring3_line = ""
+    bringup_complete_seen = False
+    fatal_error_line: str | None = None
     timed_out = False
+
+    def _process_line(text: str) -> bool:
+        nonlocal iram_rejected, bpmp_seen, stage1_seen, kernel_entry_seen
+        nonlocal gicv2_seen, gicv2_line, sched_seen, sched_line, timer_ticks, hook_ticks
+        nonlocal dinofs_seen, dinofs_line, dinofs_fail_line
+        nonlocal smp_seen, smp_line, init_loaded_seen, init_loaded_line
+        nonlocal init_ring3_seen, init_ring3_line, bringup_complete_seen, fatal_error_line
+
+        lines.append(text)
+        low = text.lower()
+        if "iram" in low and (
+            "too large" in low or "exceed" in low or "cannot load" in low or "failed" in low
+        ):
+            iram_rejected = True
+        if BPMP_SERIAL_MARKER in text:
+            bpmp_seen = True
+        if STAGE1_SERIAL_MARKER in text:
+            stage1_seen = True
+        if KERNEL_BANNER_MARKER in text:
+            kernel_entry_seen = True
+        if not gicv2_seen and KERNEL_IRQ_GICV2_RE.search(text):
+            gicv2_seen = True
+            gicv2_line = text
+        m_sched = KERNEL_SCHED_TICKS_RE.search(text)
+        if m_sched:
+            sched_seen = True
+            sched_line = text
+            timer_ticks = int(m_sched.group(1))
+            hook_ticks = int(m_sched.group(2))
+        if not dinofs_seen and KERNEL_DINOFS_OK_RE.search(text):
+            dinofs_seen = True
+            dinofs_line = text
+        elif not dinofs_fail_line and KERNEL_DINOFS_FAIL_RE.search(text):
+            dinofs_fail_line = text
+        if not smp_seen and KERNEL_SMP_ONLINE_RE.search(text):
+            smp_seen = True
+            smp_line = text
+        if not init_loaded_seen and KERNEL_INIT_LOADED_RE.search(text):
+            init_loaded_seen = True
+            init_loaded_line = text
+        if not init_ring3_seen and KERNEL_RING3_USER_RE.search(text):
+            init_ring3_seen = True
+            init_ring3_line = text
+        if KERNEL_BRINGUP_COMPLETE_MARKER in text:
+            bringup_complete_seen = True
+        if fatal_error_line is None and TEGRA_FATAL_RE.search(text):
+            fatal_error_line = text
+            return True
+
+        if require_kernel:
+            # Never stop early at [DINOBOOT-STAGE1]; wait for full kernel + SMP + INIT chain.
+            if bringup_complete_seen:
+                return True
+            if sd_info.has_init_elf:
+                return smp_seen and (init_loaded_seen or init_ring3_seen)
+            return dinofs_seen and smp_seen
+
+        # Legacy Stage-1-only mode
+        return stage1_seen
 
     def _watchdog() -> None:
         nonlocal timed_out
@@ -1185,8 +1430,9 @@ def verify_tegra_qemu_boot(
 
     sel = selectors.DefaultSelector()
     sel.register(proc.stdout, selectors.EVENT_READ)
+    done = False
     try:
-        while True:
+        while not done:
             events = sel.select(timeout=0.1)
             if not events:
                 if proc.poll() is not None or timed_out:
@@ -1202,29 +1448,22 @@ def verify_tegra_qemu_boot(
             while b"\n" in partial_buf:
                 raw_line, partial_buf = partial_buf.split(b"\n", 1)
                 text = raw_line.decode("utf-8", errors="replace").rstrip("\r")
-                lines.append(text)
-                low = text.lower()
-                if "iram" in low and ("too large" in low or "exceed" in low or "cannot load" in low or "failed" in low):
-                    iram_rejected = True
-                if BPMP_SERIAL_MARKER in text:
-                    bpmp_seen = True
-                if STAGE1_SERIAL_MARKER in text:
-                    stage1_seen = True
+                if _process_line(text):
+                    done = True
                     break
-            if stage1_seen:
+            if done:
                 break
             if not bpmp_seen and BPMP_SERIAL_MARKER.encode("ascii") in partial_buf:
                 bpmp_seen = True
-            if not stage1_seen and STAGE1_SERIAL_MARKER.encode("ascii") in partial_buf:
-                stage1_seen = True
-                break
+            if not require_kernel and not stage1_seen and STAGE1_SERIAL_MARKER.encode("ascii") in partial_buf:
+                tail_text = partial_buf.decode("utf-8", errors="replace").rstrip("\r")
+                partial_buf = b""
+                if _process_line(tail_text):
+                    done = True
+                    break
         if partial_buf:
             tail = partial_buf.decode("utf-8", errors="replace").rstrip("\r")
-            lines.append(tail)
-            if BPMP_SERIAL_MARKER in tail:
-                bpmp_seen = True
-            if STAGE1_SERIAL_MARKER in tail:
-                stage1_seen = True
+            _process_line(tail)
     finally:
         timer.cancel()
         try:
@@ -1242,31 +1481,135 @@ def verify_tegra_qemu_boot(
 
     elapsed_ms = int((time.monotonic() - start_ts) * 1000)
     report.tegra_uart_lines = lines
+    tail_preview = " | ".join(lines[-8:]) if lines else "<none>"
+    fatal_suffix = f"; fatal=`{fatal_error_line}`" if fatal_error_line else ""
+    sd_desc = (
+        f"spc={sd_info.sectors_per_cluster}, "
+        f"{sd_info.size_bytes // (1024 * 1024)} MiB, "
+        f"files=[{', '.join(sd_info.copied_files)}]"
+    )
 
+    # 1. tegra_iram_accepted
     report.add(
         stage,
         "tegra_iram_accepted",
         not iram_rejected and (bpmp_seen or proc.returncode in (None, 0, -15, -9)),
-        f"tegrax1 accepted {payload_path.stat().st_size:,} B payload into IRAM (rc={proc.returncode}, {elapsed_ms} ms)"
+        f"tegrax1 accepted {payload_path.stat().st_size:,} B payload into IRAM "
+        f"(rc={proc.returncode}, {elapsed_ms} ms; SD: {sd_desc})"
         if not iram_rejected
         else f"tegrax1 rejected payload IRAM load: {' | '.join(lines[:5])}",
     )
+
+    # 2. tegra_bpmp_uart_banner
     report.add(
         stage,
         "tegra_bpmp_uart_banner",
         bpmp_seen,
         f"BPMP emitted `{BPMP_SERIAL_MARKER}` on Tegra X1 UART-A ({elapsed_ms} ms)"
         if bpmp_seen
-        else f"missing `{BPMP_SERIAL_MARKER}` on Tegra X1 UART-A (lines: {' | '.join(lines[:8]) or '<none>'})",
+        else f"missing `{BPMP_SERIAL_MARKER}` on Tegra X1 UART-A (tail: {tail_preview}{fatal_suffix})",
     )
-    if require_stage1_marker or stage1_seen:
+
+    # 3. tegra_multiblock_fat32_stage1
+    if require_kernel or require_stage1_marker or stage1_seen:
+        mb_stage1_ok = sd_info.sectors_per_cluster >= SD_FAT32_MIN_SPC and stage1_seen
         report.add(
             stage,
-            "tegra_ccplex_stage1_handoff",
-            stage1_seen,
-            f"BPMP -> SDMMC1 -> CCPLEX handoff emitted `{STAGE1_SERIAL_MARKER}` in {elapsed_ms} ms"
-            if stage1_seen
-            else f"BPMP ran but CCPLEX did not emit `{STAGE1_SERIAL_MARKER}` within {timeout_secs:g}s (lines: {' | '.join(lines[:10])})",
+            "tegra_multiblock_fat32_stage1",
+            mb_stage1_ok,
+            f"BPMP loaded STAGE1.BIN from multi-block FAT32 ({sd_desc}) & emitted `{STAGE1_SERIAL_MARKER}`"
+            if mb_stage1_ok
+            else f"BPMP did not reach `{STAGE1_SERIAL_MARKER}` from multi-block FAT32 ({sd_desc}) "
+            f"within {timeout_secs:g}s (tail: {tail_preview}{fatal_suffix})",
+        )
+
+    # 4-8. Full kernel + GICv2 + timer IRQs + DinoFS + PSCI SMP + INIT.ELF checks
+    if require_kernel or kernel_entry_seen:
+        # 4. tegra_kernel_entry
+        report.add(
+            stage,
+            "tegra_kernel_entry",
+            kernel_entry_seen,
+            f"higher-half KERNEL.ELF emitted `{KERNEL_BANNER_MARKER}` on 32-bit Tegra UART-A"
+            if kernel_entry_seen
+            else f"missing `{KERNEL_BANNER_MARKER}` after STAGE1 handoff (tail: {tail_preview}{fatal_suffix})",
+        )
+
+        # 5. tegra_kernel_gicv2
+        report.add(
+            stage,
+            "tegra_kernel_gicv2",
+            gicv2_seen,
+            f"Tegra X1 GICv2 online: `{gicv2_line}`"
+            if gicv2_seen
+            else f"missing `[irq]` with `chip=gicv2` on UART-A (tail: {tail_preview}{fatal_suffix})",
+        )
+
+        # 6. tegra_kernel_timer_irqs (HARD GATE: zero-IRQ / zero-tick runs MUST FAIL!)
+        timer_irqs_ok = sched_seen and timer_ticks > 0 and hook_ticks > 0
+        if timer_irqs_ok:
+            timer_detail = (
+                f"live Tegra X1 timer IRQs verified: timer_ticks={timer_ticks} (>0), "
+                f"hook_ticks={hook_ticks} (>0) (`{sched_line}`)"
+            )
+        elif sched_seen:
+            timer_detail = (
+                f"ZERO/missing timer IRQs on Tegra X1: timer_ticks={timer_ticks}, "
+                f"hook_ticks={hook_ticks} (both MUST be > 0; `{sched_line}`)"
+            )
+        else:
+            timer_detail = (
+                f"missing `[sched]` `timer_ticks=N hook_ticks=M` line on UART-A "
+                f"(tail: {tail_preview}{fatal_suffix})"
+            )
+        report.add(stage, "tegra_kernel_timer_irqs", timer_irqs_ok, timer_detail)
+
+        # 7. tegra_kernel_dinofs
+        if dinofs_seen:
+            dinofs_detail = f"live TegraSdmmc1 DinoFS mounted: `{dinofs_line}`"
+        elif dinofs_fail_line:
+            dinofs_detail = f"DinoFS mount failed: `{dinofs_fail_line}`"
+        else:
+            dinofs_detail = f"missing `[dinofs]   OK` on UART-A (tail: {tail_preview}{fatal_suffix})"
+        report.add(stage, "tegra_kernel_dinofs", dinofs_seen, dinofs_detail)
+
+        # 8. tegra_kernel_psci_smp
+        report.add(
+            stage,
+            "tegra_kernel_psci_smp",
+            smp_seen,
+            f"resident VBAR_EL3 PSCI smc #0 secondary core bringup succeeded: `{smp_line}`"
+            if smp_seen
+            else f"missing `[smp]      cores_online=` (EL3 PSCI SMP failed or not reached; "
+            f"tail: {tail_preview}{fatal_suffix})",
+        )
+
+        # 9. tegra_kernel_init_user
+        if sd_info.has_init_elf or init_loaded_seen or init_ring3_seen:
+            init_ok = init_loaded_seen or init_ring3_seen
+            parts: list[str] = []
+            if init_loaded_seen:
+                parts.append(f"`{init_loaded_line}`")
+            if init_ring3_seen:
+                parts.append(f"ring3=`{init_ring3_line}`")
+            report.add(
+                stage,
+                "tegra_kernel_init_user",
+                init_ok,
+                "Ring-3 INIT.ELF verified: " + " ; ".join(parts)
+                if init_ok
+                else f"INIT.ELF present on SD image but kernel did not emit `[user]     Loaded INIT.ELF` "
+                f"(tail: {tail_preview}{fatal_suffix})",
+            )
+
+    if require_kernel or fatal_error_line is not None:
+        report.add(
+            stage,
+            "tegra_no_fatal_errors",
+            fatal_error_line is None,
+            "zero FATAL/PANIC/EL3-exception markers observed on UART-A"
+            if fatal_error_line is None
+            else f"fatal error on Tegra X1 UART-A: `{fatal_error_line}`",
         )
 
     post_qemu_pids = _list_qemu_pids()
@@ -1276,7 +1619,7 @@ def verify_tegra_qemu_boot(
         stage,
         "tegra_qemu_no_stray_processes",
         not child_alive and not stray_new,
-        f"tegra_qemu pid {child_pid} reaped cleanly; zero stray qemu-system-* processes"
+        f"tegra_qemu pid {child_pid} reaped cleanly in {elapsed_ms} ms; zero stray qemu-system-* processes"
         if (not child_alive and not stray_new)
         else f"stray tegra_qemu process(es): pid={child_pid} alive={child_alive} new={stray_new}",
     )
@@ -1316,13 +1659,17 @@ def _resolve_from_forge_dir(forge_dir: Path) -> tuple[Path | None, Path | None, 
 
 def _extract_from_sdcard_zip(
     zip_path: Path, tmp_dir: Path
-) -> tuple[Path | None, Path | None, list[str]]:
+) -> tuple[Path | None, Path | None, Path | None, list[str]]:
     notes: list[str] = []
     if not zip_path.is_file():
         raise FileNotFoundError(f"sdcard zip not found: {zip_path}")
 
     payload_out: Path | None = None
     stage1_out: Path | None = None
+    esp_out = tmp_dir / "esp"
+    dinoforge_out = esp_out / "EFI" / "DINOFORGE"
+    dinoforge_out.mkdir(parents=True, exist_ok=True)
+    extracted_esp_any = False
 
     with zipfile.ZipFile(zip_path, "r") as zf:
         names = zf.namelist()
@@ -1335,20 +1682,35 @@ def _extract_from_sdcard_zip(
                 break
         if payload_member is not None:
             payload_out = tmp_dir / "payload.bin"
-            payload_out.write_bytes(zf.read(payload_member))
+            with zf.open(payload_member, "r") as src_f, payload_out.open("wb") as dst_f:
+                shutil.copyfileobj(src_f, dst_f, length=1 << 20)
         else:
             notes.append(f"payload.bin not found in {zip_path.name} (entries: {len(names)})")
 
-        stage1_member = lower_map.get("efi/dinoforge/stage1.bin")
-        if stage1_member is not None:
-            stage1_out = tmp_dir / "STAGE1.BIN"
-            stage1_out.write_bytes(zf.read(stage1_member))
-        else:
+        # Extract ALL EFI/DINOFORGE/* files so `--sdcard-zip --tegra-qemu` tests the exact release zip.
+        for member in names:
+            if member.endswith("/"):
+                continue
+            norm = member.lstrip("./")
+            norm_lower = norm.lower()
+            if not norm_lower.startswith("efi/dinoforge/"):
+                continue
+            rel = norm[len("efi/dinoforge/"):]
+            if not rel or "/" in rel or "\\" in rel or rel in (".", ".."):
+                continue
+            dst_path = dinoforge_out / rel.upper()
+            with zf.open(member, "r") as src_f, dst_path.open("wb") as dst_f:
+                shutil.copyfileobj(src_f, dst_f, length=1 << 20)
+            extracted_esp_any = True
+            if rel.upper() == "STAGE1.BIN":
+                stage1_out = dst_path
+
+        if stage1_out is None:
             notes.append(
                 f"EFI/DINOFORGE/STAGE1.BIN not found in {zip_path.name} (entries: {len(names)})"
             )
 
-    return payload_out, stage1_out, notes
+    return payload_out, stage1_out, (esp_out if extracted_esp_any else None), notes
 
 
 # ---------------------------------------------------------------------------
@@ -1386,10 +1748,11 @@ def print_report(report: VerificationReport, verbose: bool = False) -> None:
         for line in report.qemu_uart_lines[:40]:
             print(f"  | {line}")
 
-    if verbose and report.tegra_uart_lines:
+    tegra_failed = any(c.stage == "tegra_qemu" and not c.passed for c in report.checks)
+    if (verbose or tegra_failed) and report.tegra_uart_lines:
         print("\nTegra X1 (tegra_qemu) UART-A Output:")
         print("-" * 78)
-        for line in report.tegra_uart_lines[:60]:
+        for line in report.tegra_uart_lines[:120]:
             print(f"  | {line}")
 
     passed_count = sum(1 for c in report.checks if c.passed)
@@ -1465,6 +1828,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Require tegra_qemu BPMP->SDMMC1->CCPLEX handoff to emit [DINOBOOT-STAGE1] (not just BPMP banner)",
     )
     parser.add_argument(
+        "--require-tegra-kernel",
+        action="store_true",
+        help=(
+            "Require full end-to-end Tegra X1 boot through multi-block FAT32 (spc>=8) -> "
+            "STAGE1.BIN -> higher-half KERNEL.ELF -> GICv2 + live timer IRQs "
+            "(timer_ticks>0 & hook_ticks>0) -> DinoFS mount -> EL3 PSCI SMP -> Ring-3 INIT.ELF"
+        ),
+    )
+    parser.add_argument(
         "--skip-virt-qemu",
         action="store_true",
         help="Skip standard QEMU virt Cortex-A57 Stage-1 test (useful when only tegra_qemu is installed)",
@@ -1504,10 +1876,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     with tempfile.TemporaryDirectory(prefix="df_verify_switch1_") as td:
         tmp_dir = Path(td)
+        extracted_esp_dir: Path | None = None
         if args.sdcard_zip is not None:
             source_desc = f"sdcard-zip: {args.sdcard_zip}"
             try:
-                payload_path, stage1_path, _notes = _extract_from_sdcard_zip(
+                payload_path, stage1_path, extracted_esp_dir, _notes = _extract_from_sdcard_zip(
                     args.sdcard_zip, tmp_dir
                 )
             except (FileNotFoundError, zipfile.BadZipFile) as exc:
@@ -1541,11 +1914,17 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         # Check 4: Live Tegra X1 Hardware-Emulated Boot (yellows8/tegra_qemu)
         if args.tegra_qemu:
-            esp_dir = None
-            if args.sdcard_zip is None:
+            esp_dir: Path | None = None
+            extra_esp_dirs: list[Path] = []
+            if args.sdcard_zip is not None:
+                esp_dir = extracted_esp_dir
+            else:
                 cand_esp = args.forge_dir / "esp"
                 if cand_esp.is_dir():
                     esp_dir = cand_esp
+                for cand_extra in (args.forge_dir / "switch1-sdcard", args.forge_dir):
+                    if cand_extra.is_dir():
+                        extra_esp_dirs.append(cand_extra)
             verify_tegra_qemu_boot(
                 payload_path=payload_path,
                 stage1_path=stage1_path,
@@ -1555,6 +1934,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 report=report,
                 tmp_dir=tmp_dir,
                 require_stage1_marker=args.require_tegra_stage1,
+                require_kernel=args.require_tegra_kernel,
+                extra_esp_dirs=extra_esp_dirs,
             )
 
     if args.json:

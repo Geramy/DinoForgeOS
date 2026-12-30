@@ -158,6 +158,15 @@ pub fn validate_switch1_bpmp_payload(payload_bytes: &[u8]) -> Result<Switch1Payl
     if hdr.iram_entry != SWITCH1_BPMP_IRAM_ENTRY {
         bail!("Switch 1 BPMP iram_entry 0x{:08X} != 0x{:08X}", hdr.iram_entry, SWITCH1_BPMP_IRAM_ENTRY);
     }
+    let iram_end = SWITCH1_BPMP_IRAM_ENTRY + TEGRA_X1_IRAM_SPAN_BYTES as u32;
+    if hdr.iram_stack_top > iram_end || hdr.iram_stack_top < SWITCH1_BPMP_IRAM_ENTRY + 4096 {
+        bail!("Switch 1 BPMP iram_stack_top 0x{:08X} outside safe IRAM bounds", hdr.iram_stack_top);
+    }
+    let payload_end = hdr.iram_entry.checked_add(len as u32).ok_or_else(|| anyhow::anyhow!("IRAM end overflow"))?;
+    let safe_limit = iram_end.min(hdr.iram_stack_top.saturating_sub(4096));
+    if payload_end > safe_limit {
+        bail!("Switch 1 BPMP payload end 0x{payload_end:08X} exceeds stack guard 0x{safe_limit:08X}");
+    }
     if hdr.total_size as usize != len {
         bail!("Switch 1 BPMP total_size ({}) != actual length ({len})", hdr.total_size);
     }
