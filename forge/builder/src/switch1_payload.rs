@@ -362,6 +362,12 @@ pub fn pack_switch1_payload_if_needed(
     validate_switch1_stage1(&stage1_bytes)
         .inspect_err(|_| { let _ = fs::remove_file(&stage1_path); })?;
 
+    let mut boot_log_init = vec![b' '; 64 * 1024];
+    let banner = b"# DinoForgeOS Switch 1 persistent boot log (overwritten in-place on boot)\n";
+    boot_log_init[..banner.len()].copy_from_slice(banner);
+    *boot_log_init.last_mut().unwrap() = b'\n';
+    fs::write(efi_df_dir.join("BOOT.LOG"), &boot_log_init)?;
+
     let sd_dir = out_dir.join("switch1-sdcard");
     let _ = fs::remove_dir_all(&sd_dir);
     fs::create_dir_all(&sd_dir)?;

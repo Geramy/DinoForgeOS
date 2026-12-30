@@ -1054,6 +1054,9 @@ KERNEL_IRQ_GICV2_RE = re.compile(r"\[irq\].*?\bchip=gicv2\b")
 KERNEL_SCHED_TICKS_RE = re.compile(r"\[sched\].*?\btimer_ticks=(\d+)\b.*?\bhook_ticks=(\d+)\b")
 KERNEL_DINOFS_OK_RE = re.compile(r"\[dinofs\]\s+OK\b")
 KERNEL_DINOFS_FAIL_RE = re.compile(r"\[dinofs\]\s+FAIL\b")
+KERNEL_BOOTLOG_RE = re.compile(
+    r"\[bootlog\]\s+persisted\s+/var/log/boot\.log\s+bytes=(\d+)\s+\(early=(\d+)B\s+kernel=(\d+)B\)\s+prev_rotated=(true|false)\s+fat32_mirror=(true|false)"
+)
 KERNEL_SMP_ONLINE_RE = re.compile(r"\[smp\]\s+cores_online=(\d+)/(\d+)")
 KERNEL_INIT_LOADED_RE = re.compile(r"\[user\]\s+Loaded\s+INIT\.ELF\b")
 KERNEL_RING3_USER_RE = re.compile(r"(?:\[init\]|Ring-3/EL0|Ring-3\s+init)")
@@ -1079,9 +1082,9 @@ SD_BOOT_FILES: tuple[str, ...] = (
     "BINFS.PACK",
     "BOOT.POLICY",
     "MACHINE.TOML",
+    "BOOT.LOG",
     "ROOTFS.IMG",
 )
-
 
 @dataclass
 class SdImageInfo:
@@ -1091,6 +1094,7 @@ class SdImageInfo:
     copied_files: list[str]
     has_init_elf: bool
     has_rootfs_img: bool
+    has_boot_log: bool = False
 
 
 def _collect_sd_boot_files(
@@ -1267,6 +1271,7 @@ def _build_fat32_sd_image(
             copied_files=copied_files,
             has_init_elf="INIT.ELF" in copied_files,
             has_rootfs_img="ROOTFS.IMG" in copied_files,
+            has_boot_log="BOOT.LOG" in copied_files,
         )
     finally:
         part_img.unlink(missing_ok=True)
@@ -1350,6 +1355,12 @@ def verify_tegra_qemu_boot(
     dinofs_seen = False
     dinofs_line = ""
     dinofs_fail_line = ""
+    bootlog_seen = False
+    bootlog_line = ""
+    bootlog_bytes = 0
+    bootlog_early = 0
+    bootlog_kernel = 0
+    bootlog_fat32_mirror = False
     smp_seen = False
     smp_line = ""
     init_loaded_seen = False
@@ -1364,6 +1375,7 @@ def verify_tegra_qemu_boot(
         nonlocal iram_rejected, bpmp_seen, stage1_seen, kernel_entry_seen
         nonlocal gicv2_seen, gicv2_line, sched_seen, sched_line, timer_ticks, hook_ticks
         nonlocal dinofs_seen, dinofs_line, dinofs_fail_line
+        nonlocal bootlog_seen, bootlog_line, bootlog_bytes, bootlog_early, bootlog_kernel, bootlog_fat32_mirror
         nonlocal smp_seen, smp_line, init_loaded_seen, init_loaded_line
         nonlocal init_ring3_seen, init_ring3_line, bringup_complete_seen, fatal_error_line
 
@@ -1393,6 +1405,14 @@ def verify_tegra_qemu_boot(
             dinofs_line = text
         elif not dinofs_fail_line and KERNEL_DINOFS_FAIL_RE.search(text):
             dinofs_fail_line = text
+        m_blog = KERNEL_BOOTLOG_RE.search(text)
+        if m_blog:
+            bootlog_seen = True
+            bootlog_line = text
+            bootlog_bytes = int(m_blog.group(1))
+            bootlog_early = int(m_blog.group(2))
+            bootlog_kernel = int(m_blog.group(3))
+            bootlog_fat32_mirror = m_blog.group(5) == "true"
         if not smp_seen and KERNEL_SMP_ONLINE_RE.search(text):
             smp_seen = True
             smp_line = text
@@ -1580,6 +1600,52 @@ def verify_tegra_qemu_boot(
         else:
             dinofs_detail = f"missing `[dinofs]   OK` on UART-A (tail: {tail_preview}{fatal_suffix})"
         report.add(stage, "tegra_kernel_dinofs", dinofs_ok, dinofs_detail)
+
+        # 7b. tegra_kernel_bootlog (/var/log/boot.log + FAT32 EFI/DINOFORGE/BOOT.LOG mirror)
+        bootlog_ok = (
+            bootlog_seen
+            and bootlog_bytes > 0
+            and bootlog_early > 0
+            and bootlog_kernel > 0
+            and (not sd_info.has_boot_log or bootlog_fat32_mirror)
+        )
+        fat32_readback_note = ""
+        if bootlog_ok and sd_info.has_boot_log:
+            mcopy_bin = shutil.which("mcopy")
+            if mcopy_bin:
+                blog_out = tmp_dir / "readback-boot.log"
+                mtools_env = {**os.environ, "MTOOLS_SKIP_CHECK": "1"}
+                part_spec = f"{sd_info.path}@@{2048 * 512}"
+                res_mc = subprocess.run(
+                    [mcopy_bin, "-o", "-i", part_spec, "::/EFI/DINOFORGE/BOOT.LOG", str(blog_out)],
+                    env=mtools_env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    check=False,
+                )
+                if res_mc.returncode == 0 and blog_out.is_file():
+                    blog_txt = blog_out.read_text(encoding="utf-8", errors="replace")
+                    need_markers = ("[DINOBOOT-BPMP]", "[DINOBOOT-STAGE1]", "DinoForgeOS v2.1", "[dinofs]")
+                    missing = [m for m in need_markers if m not in blog_txt]
+                    if missing:
+                        bootlog_ok = False
+                        fat32_readback_note = f"; FAT32 BOOT.LOG missing markers {missing}"
+                    else:
+                        fat32_readback_note = f"; FAT32 BOOT.LOG verified on disk ({len(blog_txt.rstrip())} B text)"
+                else:
+                    bootlog_ok = False
+                    fat32_readback_note = f"; mcopy readback failed: {res_mc.stderr.strip()}"
+        report.add(
+            stage,
+            "tegra_kernel_bootlog",
+            bootlog_ok,
+            f"persistent boot log verified: `{bootlog_line}`{fat32_readback_note}"
+            if bootlog_ok
+            else f"persistent boot log check failed (seen={bootlog_seen}, bytes={bootlog_bytes}, "
+            f"early={bootlog_early}, kernel={bootlog_kernel}, fat32_mirror={bootlog_fat32_mirror}{fat32_readback_note}; "
+            f"tail: {tail_preview}{fatal_suffix})",
+        )
 
         # 8. tegra_kernel_psci_smp
         report.add(
