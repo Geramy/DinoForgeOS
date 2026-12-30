@@ -170,7 +170,7 @@ jobs:
       - name: Build or restore yellows8/tegra_qemu (Tegra X1 / T210 + BPMP)
         run: bash scripts/build-tegra-qemu.sh "$HOME/.cache/tegra-qemu"
 
-      - name: Build nintendo-switch-1 (11 KiB BPMP Stage-0 + AArch64 Stage-1 + Kernel + DinoFS ROOTFS.IMG)
+      - name: Build nintendo-switch-1 (IRAM-bounded BPMP Stage-0 + AArch64 Stage-1 + Kernel + DinoFS ROOTFS.IMG)
         run: |
           cargo run -p xtask -- build --profile nintendo-switch-1
           cargo run -p xtask -- mkfs \
@@ -179,14 +179,12 @@ jobs:
             --rootfs target/forge/nintendo-switch-1/rootfs \
             --alloc-groups 4
 
-      - name: Run Switch 1 IRAM, Disassembly, Cortex-A57 QEMU & Full Tegra X1 (qemu-t210) Kernel Boot Gate
+      - name: Run Switch 1 QEMU boot gate with disposable signed development stages
         run: |
-          python3 scripts/verify-switch1-boot.py \
+          python3 scripts/ci-switch1-qemu-auth.py \
             --forge-dir target/forge/nintendo-switch-1 \
             --tegra-qemu "$HOME/.cache/tegra-qemu/qemu-system-aarch64" \
-            --require-tegra-kernel \
-            --timeout 90 \
-            --verbose
+            --timeout 90
 
   pki-hygiene:
     name: 5-Tier PKI & Certificate Hygiene

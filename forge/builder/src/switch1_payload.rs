@@ -266,7 +266,7 @@ fn resolve_built_elf(manifest_path: &Path, release_dir: &Path) -> Result<PathBuf
 fn build_and_objcopy_stage(
     stage_dir: &Path,
     target: &str,
-    build_std_core: bool,
+    build_std_alloc: bool,
     target_dir: &Path,
     objcopy: &Path,
     out_bin: &Path,
@@ -278,8 +278,8 @@ fn build_and_objcopy_stage(
     let m_str = manifest.to_str().context("non-UTF8 stage manifest path")?;
     let td_str = target_dir.to_str().context("non-UTF8 stage target-dir path")?;
     let mut args = vec!["build", "--manifest-path", m_str];
-    if build_std_core {
-        args.extend(["-Z", "build-std=core"]);
+    if build_std_alloc {
+        args.extend(["-Z", "build-std=core,alloc"]);
     }
     args.extend(["--target", target, "--release", "--target-dir", td_str]);
     let status = Command::new("cargo")
@@ -387,5 +387,9 @@ DinoForgeOS - Nintendo Switch 1 (HAC-001 T210 / Mariko T210B01) Standalone Bundl
   `EFI/DINOFORGE/STAGE1.BIN` into DRAM `0x8008_0000`.
 - `EFI/DINOFORGE/STAGE1.BIN`: Compiled bare-metal AArch64 Stage-1 (`ARMd`) that verifies and
   loads `EFI/DINOFORGE/KERNEL.ELF` (+ `KERNEL.SIG`, `SYSCONFIG.BIN`) with HHDM & BootInfo.
+- This build directory is unsigned. Stage-0 requires `EFI/DINOFORGE/STAGE1.BIN.sig`; the
+  release signing step adds it before a bootable SD bundle is packaged.
+- RCM injection does not hardware-authenticate Stage-0. Stage-1 verification protects the
+  handoff only relative to the Stage-0 payload that was injected.
 - Includes Tablet UI (`form_factor = \"tablet\"`) and Loom Maxwell sm_53 (`gm20b`) shaders.
 ";
