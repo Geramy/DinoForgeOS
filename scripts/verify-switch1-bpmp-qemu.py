@@ -331,7 +331,7 @@ def main() -> int:
                "sha256": {"qemu": sha256_file(qemu), "payload": sha256_file(payload),
                           "sd_image": sha256_file(sd_image), "kernel_elf": sha256_file(kernel)},
                "command": command, **result,
-               "limits": ["QEMU Tegra model only", "no physical Switch or userland proof"]}
+               "limits": ["QEMU Tegra model only", "no physical Switch proof"]}
     (out_dir / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
     print(json.dumps({key: receipt[key] for key in ("result", "stop_reason", "seconds",
           "kernel_entry", "markers", "qemu_exit")}, indent=2))
