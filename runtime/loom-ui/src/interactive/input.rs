@@ -167,6 +167,7 @@ impl DesktopSession {
                     pressed: false,
                 })
             }
+            UiInputEvent::SideButton { .. } => UiAction::None,
         }
     }
 }

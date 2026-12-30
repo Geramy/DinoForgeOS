@@ -72,6 +72,19 @@ impl DinoShell {
                 self.mark_focused_dirty();
                 self.handle_enter()
             }
+            UiInputEvent::SideButton { button, pressed } => {
+                if !pressed {
+                    return ShellAction::None;
+                }
+                match button {
+                    1 => self.lock_now(),
+                    2 => self.volume_pct = self.volume_pct.saturating_add(5).min(100),
+                    3 => self.volume_pct = self.volume_pct.saturating_sub(5),
+                    _ => return ShellAction::None,
+                }
+                self.dirty_layers |= DIRTY_ALL;
+                ShellAction::Redraw
+            }
             _ => ShellAction::None,
         }
     }
@@ -143,8 +156,12 @@ impl DinoShell {
                     let r = self.window_visual_rect(&self.windows[i], top_vis == Some(i));
                     let body = window_body_rect(r);
                     (
-                        self.cursor_x.saturating_sub(body.x).min(body.w.saturating_sub(1)),
-                        self.cursor_y.saturating_sub(body.y).min(body.h.saturating_sub(1)),
+                        self.cursor_x
+                            .saturating_sub(body.x)
+                            .min(body.w.saturating_sub(1)),
+                        self.cursor_y
+                            .saturating_sub(body.y)
+                            .min(body.h.saturating_sub(1)),
                     )
                 } else {
                     (0, 0)

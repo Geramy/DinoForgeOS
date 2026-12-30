@@ -26,6 +26,10 @@ pub fn decode_input_event(ev: InputEventAbi) -> Option<UiInputEvent> {
         6 => Some(UiInputEvent::TouchDown { x: ev.a, y: ev.b }),
         7 => Some(UiInputEvent::TouchMove { x: ev.a, y: ev.b }),
         8 => Some(UiInputEvent::TouchUp { x: ev.a, y: ev.b }),
+        9 if (1..=3).contains(&ev.a) => Some(UiInputEvent::SideButton {
+            button: ev.a as u8,
+            pressed: ev.b != 0,
+        }),
         _ => None,
     }
 }

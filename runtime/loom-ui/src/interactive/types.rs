@@ -63,6 +63,8 @@ pub enum UiInputEvent {
     TouchDown { x: u32, y: u32 },
     TouchMove { x: u32, y: u32 },
     TouchUp { x: u32, y: u32 },
+    /// Switch 1 side key ID (1=power, 2=volume up, 3=volume down).
+    SideButton { button: u8, pressed: bool },
 }
 
 /// Low-level UI action returned by `DesktopSession::handle_event`.
