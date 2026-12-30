@@ -170,8 +170,14 @@ jobs:
       - name: Build or restore yellows8/tegra_qemu (Tegra X1 / T210 + BPMP)
         run: bash scripts/build-tegra-qemu.sh "$HOME/.cache/tegra-qemu"
 
-      - name: Build nintendo-switch-1 (9.1 KiB BPMP Stage-0 + AArch64 Stage-1 + Kernel)
-        run: cargo run -p xtask -- build --profile nintendo-switch-1
+      - name: Build nintendo-switch-1 (11 KiB BPMP Stage-0 + AArch64 Stage-1 + Kernel + DinoFS ROOTFS.IMG)
+        run: |
+          cargo run -p xtask -- build --profile nintendo-switch-1
+          cargo run -p xtask -- mkfs \
+            --out target/forge/nintendo-switch-1/switch1-sdcard/EFI/DINOFORGE/ROOTFS.IMG \
+            --disk-mb 32 \
+            --rootfs target/forge/nintendo-switch-1/rootfs \
+            --alloc-groups 4
 
       - name: Run Switch 1 IRAM, Disassembly, Cortex-A57 QEMU & Full Tegra X1 (qemu-t210) Kernel Boot Gate
         run: |
