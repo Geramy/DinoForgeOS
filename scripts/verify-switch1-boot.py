@@ -1564,14 +1564,22 @@ def verify_tegra_qemu_boot(
             )
         report.add(stage, "tegra_kernel_timer_irqs", timer_irqs_ok, timer_detail)
 
-        # 7. tegra_kernel_dinofs
-        if dinofs_seen:
+        # 7. tegra_kernel_dinofs (when ROOTFS.IMG is on the SD image, MUST mount pre_populated=true!)
+        dinofs_ok = dinofs_seen and (
+            not sd_info.has_rootfs_img or "pre_populated=true" in dinofs_line
+        )
+        if dinofs_ok:
             dinofs_detail = f"live TegraSdmmc1 DinoFS mounted: `{dinofs_line}`"
+        elif dinofs_seen and sd_info.has_rootfs_img:
+            dinofs_detail = (
+                f"ROOTFS.IMG present on SD image but DinoFS mounted with pre_populated=false "
+                f"(fell back instead of mounting live FAT32 ROOTFS.IMG): `{dinofs_line}`"
+            )
         elif dinofs_fail_line:
             dinofs_detail = f"DinoFS mount failed: `{dinofs_fail_line}`"
         else:
             dinofs_detail = f"missing `[dinofs]   OK` on UART-A (tail: {tail_preview}{fatal_suffix})"
-        report.add(stage, "tegra_kernel_dinofs", dinofs_seen, dinofs_detail)
+        report.add(stage, "tegra_kernel_dinofs", dinofs_ok, dinofs_detail)
 
         # 8. tegra_kernel_psci_smp
         report.add(
