@@ -13,10 +13,12 @@ Verifies:
      event-driven UART stream matching for `[DINOBOOT-STAGE1]` (zero blind sleeps, strict
      watchdog timeout, guaranteed QEMU cleanup with zero stray processes).
   4. Full end-to-end `yellows8/tegra_qemu` (`-machine tegrax1`) boot gate from a multi-block
-     (`-s 8`, `sectors_per_cluster >= 8`) MBR+FAT32 SD image through BPMP Stage-0 ->
+     MBR+FAT32 SD image (8 or 32 sectors/cluster) through BPMP Stage-0 ->
      `STAGE1.BIN` -> higher-half `KERNEL.ELF` -> Tegra X1 GICv2 + live ARM Generic Timer IRQs
      (`timer_ticks > 0` and `hook_ticks > 0`) -> live `TegraSdmmc1` DinoFS rootfs mount ->
      resident `VBAR_EL3` PSCI SMP -> Ring-3 `INIT.ELF`.
+  5. Optional two-boot SD persistence gate checks BOOT.LOG readback and rejects changed image
+     sectors outside BOOT.LOG/ROOTFS.IMG extents on each boot.
 """
 
 from __future__ import annotations
@@ -39,6 +41,8 @@ import zipfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Sequence
+
+from switch1_sd_audit import Fat32Image, changed_sectors, poison_file_tail, sector_digests
 
 # ---------------------------------------------------------------------------
 # Tegra X1 / Switch 1 Bootloader Constants
@@ -1074,6 +1078,8 @@ TEGRA_FATAL_RE = re.compile(
 )
 
 SD_FAT32_MIN_SPC = 8  # 8 sectors/cluster = 4 KiB clusters (forces multi-block CMD18 reads)
+BOOT_LOG_POISON = b"DINOBOOT-SECOND-BOOT-STALE-TAIL"
+BOOT_LOG_HEADER = b"# DinoForgeOS Switch 1 persistent boot log (overwritten in-place on boot)\n"
 SD_BOOT_FILES: tuple[str, ...] = (
     "KERNEL.ELF",
     "KERNEL.SIG",
@@ -1142,15 +1148,15 @@ def _build_fat32_sd_image(
     stage1_path: Path,
     esp_dir: Path | None,
     extra_esp_dirs: Sequence[Path] = (),
+    sectors_per_cluster: int = SD_FAT32_MIN_SPC,
 ) -> SdImageInfo:
-    """Create a power-of-2 sparse MBR+FAT32 (`-s 8`) SD image with EFI/DINOFORGE/* files.
+    """Create a power-of-2 sparse MBR+FAT32 SD image with EFI/DINOFORGE/* files.
 
-    Uses `mkfs.vfat -F 32 -s 8` (4 KiB clusters) so every cluster read exercises multi-block
-    SDMMC1 `CMD18`, and verifies the FAT32 BPB `sectors_per_cluster` byte at offset `0x0D` is >= 8.
-    Minimum size is 512 MiB (sparse) to satisfy both the FAT32 >= 65,525 cluster minimum at
-    4 KiB/cluster (~260 MiB) and QEMU's power-of-2 SD card image requirement, scaling up to
-    the next power of 2 automatically when a large `ROOTFS.IMG` (e.g. 1024 MiB) is included.
+    FAT32 requires at least 65,525 clusters, so a 32-sector layout needs a 2 GiB image.
+    QEMU requires a power-of-2 SD image size.
     """
+    if sectors_per_cluster < SD_FAT32_MIN_SPC or sectors_per_cluster & (sectors_per_cluster - 1):
+        raise ValueError("FAT32 sectors per cluster must be a power of two >= 8")
     mkfs = shutil.which("mkfs.vfat") or shutil.which("mkfs.fat")
     mmd = shutil.which("mmd")
     mcopy = shutil.which("mcopy")
@@ -1165,8 +1171,11 @@ def _build_fat32_sd_image(
     )
 
     # Power-of-2 SD card image size (QEMU sd-card requirement) with >= 64 MiB headroom
-    # and >= 512 MiB floor so `mkfs.vfat -F 32 -s 8` always exceeds 65,525 clusters.
-    min_needed = total_payload_bytes + (64 * 1024 * 1024)
+    # Include FAT and reserved-sector headroom beyond the FAT32 65,525-cluster boundary.
+    min_needed = max(
+        total_payload_bytes + (64 * 1024 * 1024),
+        65_526 * sectors_per_cluster * 512 + (16 * 1024 * 1024),
+    )
     size_bytes = 512 * 1024 * 1024
     while size_bytes < min_needed:
         size_bytes *= 2
@@ -1184,7 +1193,7 @@ def _build_fat32_sd_image(
         with part_img.open("wb") as pf:
             pf.truncate(part_sectors * 512)
         res = subprocess.run(
-            [mkfs, "-F", "32", "-s", "8", "-n", "DINOFORGE", str(part_img)],
+            [mkfs, "-F", "32", "-s", str(sectors_per_cluster), "-n", "DINOFORGE", str(part_img)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
@@ -1192,19 +1201,18 @@ def _build_fat32_sd_image(
         )
         if res.returncode != 0:
             raise RuntimeError(
-                f"{mkfs} -F 32 -s 8 failed (rc={res.returncode}): {res.stderr.strip()}"
+                f"{mkfs} -F 32 -s {sectors_per_cluster} failed (rc={res.returncode}): {res.stderr.strip()}"
             )
 
-        # Verify FAT32 BPB byte at offset 0x0D (`BPB_SecPerClus`) is >= 8 (multi-block).
+        # Verify the exact requested cluster size, not merely a multi-block layout.
         with part_img.open("rb") as pf:
             bpb = pf.read(512)
         if len(bpb) < 512 or bpb[510:512] != b"\x55\xaa":
             raise RuntimeError("FAT32 partition VBR missing 0x55AA boot signature")
-        sectors_per_cluster = bpb[0x0D]
-        if sectors_per_cluster < SD_FAT32_MIN_SPC:
+        if sectors_per_cluster != bpb[0x0D]:
             raise RuntimeError(
-                f"FAT32 BPB offset 0x0D sectors_per_cluster={sectors_per_cluster} "
-                f"(< {SD_FAT32_MIN_SPC}); image is not multi-block FAT32"
+                f"FAT32 BPB offset 0x0D sectors_per_cluster={bpb[0x0D]} "
+                f"(expected {sectors_per_cluster})"
             )
 
         subprocess.run([mmd, "-i", str(part_img), "::/EFI"], env=mtools_env, check=True)
@@ -1258,10 +1266,10 @@ def _build_fat32_sd_image(
         with sd_img_path.open("rb") as check_f:
             check_f.seek(part_lba * 512 + 0x0D)
             final_spc_raw = check_f.read(1)
-        if not final_spc_raw or final_spc_raw[0] < SD_FAT32_MIN_SPC:
+        if not final_spc_raw or final_spc_raw[0] != sectors_per_cluster:
             raise RuntimeError(
                 f"assembled SD image FAT32 BPB sectors_per_cluster="
-                f"{final_spc_raw[0] if final_spc_raw else 0} < {SD_FAT32_MIN_SPC}"
+                f"{final_spc_raw[0] if final_spc_raw else 0} (expected {sectors_per_cluster})"
             )
 
         return SdImageInfo(
@@ -1288,29 +1296,59 @@ def verify_tegra_qemu_boot(
     require_stage1_marker: bool = False,
     require_kernel: bool = False,
     extra_esp_dirs: Sequence[Path] = (),
-) -> None:
+    sectors_per_cluster: int = SD_FAT32_MIN_SPC,
+    sd_info: SdImageInfo | None = None,
+    audit_sd_deltas: bool = False,
+    boot_number: int = 1,
+) -> SdImageInfo | None:
     stage = "tegra_qemu"
     if not os.path.isfile(tegra_qemu_bin) or not os.access(tegra_qemu_bin, os.X_OK):
         report.add(stage, "tegra_qemu_binary", False, f"not executable: {tegra_qemu_bin}")
-        return
+        return sd_info
     if payload_path is None or not payload_path.is_file():
         report.add(stage, "tegra_qemu_boot", False, "skipped: payload.bin missing")
-        return
+        return sd_info
     if stage1_path is None or not stage1_path.is_file():
         report.add(stage, "tegra_qemu_boot", False, "skipped: STAGE1.BIN missing")
-        return
+        return sd_info
 
     sd_img = tmp_dir / "switch1-tegra-sd.img"
-    try:
-        sd_info = _build_fat32_sd_image(
-            sd_img,
-            stage1_path,
-            esp_dir,
-            extra_esp_dirs=extra_esp_dirs,
-        )
-    except Exception as exc:
-        report.add(stage, "tegra_sd_image", False, f"failed building multi-block FAT32 SD image: {exc}")
-        return
+    if sd_info is None:
+        try:
+            sd_info = _build_fat32_sd_image(
+                sd_img,
+                stage1_path,
+                esp_dir,
+                extra_esp_dirs=extra_esp_dirs,
+                sectors_per_cluster=sectors_per_cluster,
+            )
+        except Exception as exc:
+            report.add(stage, "tegra_sd_image", False, f"failed building multi-block FAT32 SD image: {exc}")
+            return None
+
+    baseline: bytes | None = None
+    allowed = ()
+    if audit_sd_deltas:
+        try:
+            fat = Fat32Image(sd_info.path)
+            boot_log = fat.file("EFI/DINOFORGE/BOOT.LOG")
+            rootfs = fat.file("EFI/DINOFORGE/ROOTFS.IMG")
+            if boot_log.size != 65_536:
+                raise ValueError(f"BOOT.LOG must be 65,536 bytes, got {boot_log.size}")
+            with sd_info.path.open("rb") as image:
+                image.seek(boot_log.extents[0].start * 512)
+                if image.read(len(BOOT_LOG_HEADER)) != BOOT_LOG_HEADER:
+                    raise ValueError("BOOT.LOG template header was not preserved before boot")
+            allowed = boot_log.extents + rootfs.extents
+            ordered = sorted(allowed)
+            if any(left.end > right.start for left, right in zip(ordered, ordered[1:])):
+                raise ValueError("BOOT.LOG and ROOTFS.IMG extents overlap")
+            if boot_number > 1:
+                poison_file_tail(sd_info.path, boot_log, BOOT_LOG_POISON)
+            baseline = sector_digests(sd_info.path)
+        except (OSError, ValueError) as exc:
+            report.add(stage, "tegra_sd_delta_audit_setup", False, str(exc))
+            return sd_info
 
     cmd = [
         tegra_qemu_bin,
@@ -1613,7 +1651,7 @@ def verify_tegra_qemu_boot(
         if bootlog_ok and sd_info.has_boot_log:
             mcopy_bin = shutil.which("mcopy")
             if mcopy_bin:
-                blog_out = tmp_dir / "readback-boot.log"
+                blog_out = tmp_dir / f"readback-boot-{boot_number}.log"
                 mtools_env = {**os.environ, "MTOOLS_SKIP_CHECK": "1"}
                 part_spec = f"{sd_info.path}@@{2048 * 512}"
                 res_mc = subprocess.run(
@@ -1625,7 +1663,8 @@ def verify_tegra_qemu_boot(
                     check=False,
                 )
                 if res_mc.returncode == 0 and blog_out.is_file():
-                    blog_txt = blog_out.read_text(encoding="utf-8", errors="replace")
+                    blog_bytes = blog_out.read_bytes()
+                    blog_txt = blog_bytes.decode("utf-8", errors="replace")
                     need_markers = ("[DINOBOOT-BPMP]", "[DINOBOOT-STAGE1]", "DinoForgeOS v2.1", "[dinofs]")
                     missing = [m for m in need_markers if m not in blog_txt]
                     if missing:
@@ -1633,6 +1672,12 @@ def verify_tegra_qemu_boot(
                         fat32_readback_note = f"; FAT32 BOOT.LOG missing markers {missing}"
                     else:
                         fat32_readback_note = f"; FAT32 BOOT.LOG verified on disk ({len(blog_txt.rstrip())} B text)"
+                    if not blog_bytes.startswith(BOOT_LOG_HEADER):
+                        bootlog_ok = False
+                        fat32_readback_note += "; BOOT.LOG template header was not preserved"
+                    if BOOT_LOG_POISON.decode("ascii") in blog_txt:
+                        bootlog_ok = False
+                        fat32_readback_note += "; prior-boot tail sentinel was not cleared"
                 else:
                     bootlog_ok = False
                     fat32_readback_note = f"; mcopy readback failed: {res_mc.stderr.strip()}"
@@ -1686,6 +1731,19 @@ def verify_tegra_qemu_boot(
             else f"fatal error on Tegra X1 UART-A: `{fatal_error_line}`",
         )
 
+    if baseline is not None:
+        try:
+            changed, forbidden = changed_sectors(sd_info.path, baseline, allowed)
+            report.add(
+                stage,
+                "tegra_sd_changed_sector_allowlist",
+                not forbidden,
+                f"boot={boot_number}, changed_sectors={changed}; only BOOT.LOG and ROOTFS.IMG "
+                f"extents may differ; unexpected LBAs={forbidden}",
+            )
+        except (OSError, ValueError) as exc:
+            report.add(stage, "tegra_sd_changed_sector_allowlist", False, str(exc))
+
     post_qemu_pids = _list_qemu_pids()
     stray_new = sorted(post_qemu_pids - pre_qemu_pids)
     child_alive = _pid_is_alive(child_pid) or proc.poll() is None
@@ -1697,6 +1755,7 @@ def verify_tegra_qemu_boot(
         if (not child_alive and not stray_new)
         else f"stray tegra_qemu process(es): pid={child_pid} alive={child_alive} new={stray_new}",
     )
+    return sd_info
 
 
 # ---------------------------------------------------------------------------
@@ -1911,6 +1970,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--sd-sectors-per-cluster",
+        type=int,
+        choices=(8, 32),
+        default=8,
+        help="FAT32 sectors per cluster in the disposable Tegra SD image (default: 8; card-matched: 32)",
+    )
+    parser.add_argument(
+        "--repeat-tegra-boots",
+        type=int,
+        choices=(1, 2),
+        default=1,
+        help="Boot the same disposable Tegra SD image twice (default: 1)",
+    )
+    parser.add_argument(
+        "--audit-sd-deltas",
+        action="store_true",
+        help="Reject sectors whose bytes changed outside BOOT.LOG and ROOTFS.IMG FAT32 extents",
+    )
+    parser.add_argument(
         "--skip-virt-qemu",
         action="store_true",
         help="Skip standard QEMU virt Cortex-A57 Stage-1 test (useful when only tegra_qemu is installed)",
@@ -1937,6 +2015,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.timeout <= 0:
         parser.error("--timeout must be > 0")
+    if (args.repeat_tegra_boots > 1 or args.audit_sd_deltas) and not args.tegra_qemu:
+        parser.error("--repeat-tegra-boots and --audit-sd-deltas require --tegra-qemu")
+    if args.repeat_tegra_boots > 1 and not args.audit_sd_deltas:
+        parser.error("--repeat-tegra-boots 2 requires --audit-sd-deltas")
 
     try:
         objdump_bin: str | None = find_llvm_objdump(args.objdump_bin)
@@ -1999,18 +2081,34 @@ def main(argv: Sequence[str] | None = None) -> int:
                 for cand_extra in (args.forge_dir / "switch1-sdcard", args.forge_dir):
                     if cand_extra.is_dir():
                         extra_esp_dirs.append(cand_extra)
-            verify_tegra_qemu_boot(
-                payload_path=payload_path,
-                stage1_path=stage1_path,
-                esp_dir=esp_dir,
-                tegra_qemu_bin=args.tegra_qemu,
-                timeout_secs=args.timeout,
-                report=report,
-                tmp_dir=tmp_dir,
-                require_stage1_marker=args.require_tegra_stage1,
-                require_kernel=args.require_tegra_kernel,
-                extra_esp_dirs=extra_esp_dirs,
-            )
+            sd_info: SdImageInfo | None = None
+            for boot_number in range(1, args.repeat_tegra_boots + 1):
+                boot_report = report if boot_number == 1 else VerificationReport(source=source_desc)
+                sd_info = verify_tegra_qemu_boot(
+                    payload_path=payload_path,
+                    stage1_path=stage1_path,
+                    esp_dir=esp_dir,
+                    tegra_qemu_bin=args.tegra_qemu,
+                    timeout_secs=args.timeout,
+                    report=boot_report,
+                    tmp_dir=tmp_dir,
+                    require_stage1_marker=args.require_tegra_stage1,
+                    require_kernel=args.require_tegra_kernel,
+                    extra_esp_dirs=extra_esp_dirs,
+                    sectors_per_cluster=args.sd_sectors_per_cluster,
+                    sd_info=sd_info,
+                    audit_sd_deltas=args.audit_sd_deltas,
+                    boot_number=boot_number,
+                )
+                if boot_number > 1:
+                    for check in boot_report.checks:
+                        check.name += f"_boot{boot_number}"
+                        report.checks.append(check)
+                    report.tegra_uart_lines.extend(boot_report.tegra_uart_lines)
+                if sd_info is None or any(
+                    not check.passed for check in boot_report.checks if check.stage == "tegra_qemu"
+                ):
+                    break
 
     if args.json:
         payload_json = asdict(report)
