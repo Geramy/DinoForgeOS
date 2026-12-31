@@ -19,42 +19,14 @@ pub extern "C" fn _start() -> ! {
     let mut state = ShellState::new();
     let _ = writeln!(out, "[shell/r3] DinoForgeOS Shell ready (PATH={}).", SHELL_PATH);
 
-    for script_line in [
-        "write hello.txt Created from Ring-3 shell!",
-        "ls",
-        "stat hello.txt",
-        "cat hello.txt",
-        "dma-gpu hello.txt",
-        "hello-cpp",
-        "/services/userd",
-        "/services/sessiond",
-        "/apps/demo/app",
-        "/apps/auto/app",
-        "gpu-test",
-        "dhcp",
-        "netstat",
-        "ping 10.0.2.2",
-        "curl 10.0.2.100 80",
-        "vpp",
-        "pin",
-        "accel",
-    ] {
-        let _ = writeln!(out, "dinoforge> {}", script_line);
-        let _ = exec_line(&mut state, script_line);
-    }
-
-    for (svc_path, svc_args) in [
-        ("/services/userd", "--daemon"),
-        ("/services/serviced", "--daemon"),
-        ("/services/sessiond", "--daemon"),
-    ] {
-        match spawn_background_ex(&state, svc_path, svc_args) {
-            Ok(pid) => {
-                let _ = writeln!(out, "[init] started {} {} (pid={})", svc_path, svc_args, pid);
-            }
-            Err(e) => {
-                let _ = writeln!(out, "[init] {} {} skipped: {}", svc_path, svc_args, e);
-            }
+    // The service manager starts userd and the persistent sessiond in unit order.
+    // Hardware boots must not wait for interactive demos or a QEMU-only endpoint.
+    match spawn_background_ex(&state, "/services/serviced", "--daemon --spawn") {
+        Ok(pid) => {
+            let _ = writeln!(out, "[init] started serviced --daemon --spawn (pid={})", pid);
+        }
+        Err(e) => {
+            let _ = writeln!(out, "[init] serviced launch failed: {}", e);
         }
     }
 
