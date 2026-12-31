@@ -77,7 +77,7 @@ pub fn run_modern_shell(
     let my_pid = proc::getpid() as u32;
     {
         let mut pid_buf = [0u8; 32];
-        if let Ok(f) = File::open("tmp/sessiond.pid")
+        if let Ok(f) = File::open("run/sessiond.pid")
             && let Ok(n) = f.read(&mut pid_buf, 0)
             && let Ok(s) = core::str::from_utf8(&pid_buf[..n])
             && let Ok(old_pid) = s.trim().parse::<u32>()
@@ -88,8 +88,8 @@ pub fn run_modern_shell(
         }
         let mut cur_pid = FixedBuf::<24>::new();
         let _ = writeln!(cur_pid, "{}", my_pid);
-        let _ = runtime_syslib::fs::mkdir("tmp");
-        if let Ok(f) = File::create("tmp/sessiond.pid") {
+        let _ = runtime_syslib::fs::mkdir("run");
+        if let Ok(f) = File::create("run/sessiond.pid") {
             let _ = f.write(cur_pid.as_str().as_bytes());
         }
     }

@@ -1,5 +1,5 @@
 use core::fmt::{self, Write};
-use runtime_abi::syscall::{AF_UNIX, CapId, SOCK_CLOEXEC, SOCK_STREAM, SyscallNr};
+use runtime_abi::syscall::{AF_UNIX, CapId, SOCK_CLOEXEC, SOCK_NONBLOCK, SOCK_STREAM, SyscallNr};
 use runtime_syslib::{net, syscall6, task};
 
 pub struct FixedBuf<const N: usize> {
@@ -81,7 +81,7 @@ pub fn channel_recv_bytes(cap: CapId, out: &mut [u8]) -> Result<usize, isize> {
 }
 
 pub fn unix_ipc_roundtrip(sock_path: &str, req: &str, out_buf: &mut [u8; 256]) -> Option<usize> {
-    let srv = unix_socket_create(SOCK_STREAM | SOCK_CLOEXEC).ok()?;
+    let srv = unix_socket_create(SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC).ok()?;
     let rc = unsafe {
         syscall6(
             SyscallNr::NetConnect,

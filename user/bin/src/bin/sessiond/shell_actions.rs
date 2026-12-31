@@ -276,6 +276,8 @@ pub fn handle_shell_ui_event(
             || clean_head == "/bin/window_client_test"
             || clean_head == "firefox"
             || clean_head == "/bin/firefox"
+            || clean_head == "dino"
+            || clean_head == "/bin/dino"
             || clean_head.starts_with("/apps/");
         if is_gui_or_bg {
             let mut exec_buf = FixedBuf::<64>::new();
