@@ -1,7 +1,8 @@
 use core::fmt::Write;
 use runtime_abi::syscall::SyscallNr;
 use runtime_service_mgr::{
-    ServiceSupervisor, default_sshd_unit, default_userd_unit, parse_unit_toml,
+    ServiceSupervisor, default_sessiond_unit, default_sshd_unit, default_userd_unit,
+    parse_unit_toml,
 };
 use runtime_syslib::{Console, File, SpawnExDesc, fs, proc, syscall6};
 
@@ -85,6 +86,9 @@ pub fn load_units_from_dinofs(sup: &mut ServiceSupervisor, out: &mut Console) ->
         }
     }
     if sup.find("userd").is_none() && sup.register(default_userd_unit()).is_ok() {
+        loaded += 1;
+    }
+    if sup.find("sessiond").is_none() && sup.register(default_sessiond_unit()).is_ok() {
         loaded += 1;
     }
     if sup.find_by_name_or_id("sshd").is_none() && sup.register(default_sshd_unit()).is_ok() {

@@ -1,4 +1,4 @@
-//! Core unit types, constants, and zero-alloc accessors.
+//! Core unit types, limits, and zero-alloc accessors.
 
 /// Maximum byte length of a service name or dependency name.
 pub const MAX_NAME_LEN: usize = 24;
@@ -17,42 +17,6 @@ pub const MAX_ARG_LEN: usize = 24;
 
 /// Maximum number of `after` DAG dependencies per service unit.
 pub const MAX_DEPS: usize = 4;
-
-/// Canonical default unit TOML for core user/vault daemon (`userd`).
-pub const DEFAULT_USERD_UNIT_TOML: &str = "\
-# DinoForgeOS Core User & FBE Vault Service
-[service]
-name = \"userd\"
-exec = \"/services/userd\"
-after = []
-enabled = true
-power_class = \"critical\"
-restart_policy = \"always\"
-visibility = \"system_only\"
-owner_uid = 0
-required_caps = 0x01
-cpu_quota_pct = 100
-wake_interval_ms = 500
-";
-
-/// Canonical default unit TOML for OpenSSH Server (`org.dinoforge.sshd`, disabled at boot).
-pub const DEFAULT_SSHD_UNIT_TOML: &str = "\
-# DinoForgeOS OpenSSH Server (Explicit User Opt-In Required via OOBE/Settings/dinoctl)
-[service]
-name = \"sshd\"
-service_id = \"org.dinoforge.sshd\"
-exec = \"/sbin/sshd\"
-args = [\"-D\", \"-e\"]
-after = [\"userd\"]
-enabled = false
-power_class = \"background\"
-restart_policy = \"on_failure\"
-visibility = \"system_only\"
-owner_uid = 0
-required_caps = 0x05
-cpu_quota_pct = 50
-wake_interval_ms = 2000
-";
 
 /// Power and battery scheduling class for a managed service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

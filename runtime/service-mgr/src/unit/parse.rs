@@ -1,8 +1,8 @@
 //! Zero-alloc TOML parser and unit entry scanner for `/config/services/*.toml`.
 
+use super::defaults::{DEFAULT_SESSIOND_UNIT_TOML, DEFAULT_SSHD_UNIT_TOML, DEFAULT_USERD_UNIT_TOML};
 use super::types::{
-    DEFAULT_SSHD_UNIT_TOML, DEFAULT_USERD_UNIT_TOML, PowerClass, RestartPolicy, ServiceUnit,
-    ServiceVisibility, UnitParseError, eq_ignore_ascii_case,
+    PowerClass, RestartPolicy, ServiceUnit, ServiceVisibility, UnitParseError, eq_ignore_ascii_case,
 };
 
 /// Parses a 64-character hexadecimal SHA-256 digest into 32 raw bytes.
@@ -125,6 +125,11 @@ pub fn default_userd_unit() -> ServiceUnit {
         u.visibility = ServiceVisibility::SystemOnly;
         u
     })
+}
+
+/// Returns the core desktop unit when its protected config is unavailable at boot.
+pub fn default_sessiond_unit() -> ServiceUnit {
+    parse_unit_toml(DEFAULT_SESSIOND_UNIT_TOML).expect("built-in sessiond unit must parse")
 }
 
 /// Returns the default `org.dinoforge.sshd` unit (`enabled = false` by default at boot).

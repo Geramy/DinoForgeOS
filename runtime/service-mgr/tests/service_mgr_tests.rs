@@ -747,17 +747,34 @@ fn collect_service_units_handles_large_listings_and_scoped_dir() {
 }
 
 #[test]
-fn default_userd_and_sshd_units_form_valid_dag_without_config_files() {
-    use runtime_service_mgr::default_userd_unit;
+fn boot_units_start_desktop_after_userd_without_config_files() {
+    use runtime_service_mgr::{default_sessiond_unit, default_userd_unit};
+
+    let sessiond = default_sessiond_unit();
+    assert_eq!(sessiond.exec_str(), "/services/sessiond");
+    assert!(sessiond.enabled);
+    assert_eq!(sessiond.power_class, PowerClass::Critical);
+    assert_eq!(sessiond.restart_policy, RestartPolicy::Always);
+    assert_eq!(sessiond.visibility, ServiceVisibility::SamePublisher);
+    assert_eq!(sessiond.dep_str(0), Some("userd"));
+    assert_eq!(sessiond.required_caps, 0x03);
+    assert_eq!(sessiond.wake_interval_ms, 16);
+    assert_eq!(
+        sessiond.publisher_key_sha256,
+        parse_hex_sha256("d10f0a9e00000000000000000000000000000000000000000000000000000001")
+            .unwrap()
+    );
 
     let mut sup = ServiceSupervisor::new();
-    // Register sshd FIRST (so missing userd would trigger MissingDependency{0,0})
+    // Register dependents first to exercise the boot DAG when protected TOMLs cannot be read.
+    sup.register(sessiond).unwrap();
     sup.register(default_sshd_unit()).unwrap();
     sup.register(default_userd_unit()).unwrap();
 
     let mut order = [0usize; MAX_SERVICES];
     let count = sup.compute_start_order(&mut order).unwrap();
-    assert_eq!(count, 2);
+    assert_eq!(count, 3);
     assert_eq!(sup.get(order[0]).unwrap().unit.name_str(), "userd");
-    assert_eq!(sup.get(order[1]).unwrap().unit.name_str(), "sshd");
+    assert_eq!(sup.get(order[1]).unwrap().unit.name_str(), "sessiond");
+    assert_eq!(sup.get(order[2]).unwrap().unit.name_str(), "sshd");
 }
